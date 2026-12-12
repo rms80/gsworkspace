@@ -49,6 +49,45 @@ export async function saveToDisk(
   await fs.writeFile(filePath, data)
 }
 
+/** Saves a file by moving it into place (so its contents never pass through memory) */
+export async function saveFileToDisk(key: string, sourcePath: string): Promise<void> {
+  const filePath = resolvePath(key)
+  validatePath(filePath)
+  await ensureDir(filePath)
+  try {
+    await fs.rename(sourcePath, filePath)
+  } catch (error: unknown) {
+    // A different drive, or (on Windows) a file being replaced while it's open, e.g. a video
+    // that's playing: copy over it instead
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') throw error
+    await fs.copyFile(sourcePath, filePath)
+    await fs.unlink(sourcePath)
+  }
+}
+
+/** The path of a stored file, or null if there's no such file */
+export async function findOnDisk(key: string): Promise<string | null> {
+  const filePath = resolvePath(key)
+  validatePath(filePath)
+  try {
+    return (await fs.stat(filePath)).isFile() ? filePath : null
+  } catch {
+    return null
+  }
+}
+
+/** Copies a stored file to another key. Returns its size, or null if there's no such file. */
+export async function copyOnDisk(sourceKey: string, destKey: string): Promise<number | null> {
+  const sourcePath = await findOnDisk(sourceKey)
+  if (!sourcePath) return null
+  const destPath = resolvePath(destKey)
+  validatePath(destPath)
+  await ensureDir(destPath)
+  await fs.copyFile(sourcePath, destPath)
+  return (await fs.stat(destPath)).size
+}
+
 export async function loadFromDisk(key: string): Promise<string | null> {
   const filePath = resolvePath(key)
   validatePath(filePath)

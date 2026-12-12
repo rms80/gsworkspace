@@ -8,7 +8,8 @@ import { CodingRobotSessionView } from '../hooks/useCodingRobotManager'
 import { pickRobotFolder } from '../utils/robotFolder'
 import { openServerFolder } from '../api/agentSessions'
 import { config } from '../config'
-import { uploadImage } from '../api/images'
+import { uploadImage, getImageDimensions } from '../api/images'
+import { readFileAsDataUrl } from '../utils/fileRead'
 import { uploadPdf, uploadPdfThumbnail } from '../api/pdfs'
 import { uploadTextFile } from '../api/textfiles'
 import { ACTIVE_WORKSPACE } from '../api/workspace'
@@ -135,7 +136,7 @@ interface InfiniteCanvasProps {
   onAddImageGenPrompt?: (x?: number, y?: number) => string
   onAddHtmlGenPrompt?: (x?: number, y?: number) => void
   onAddCodingRobot?: (x?: number, y?: number) => void
-  videoPlaceholders?: Array<{id: string, x: number, y: number, width: number, height: number, name: string}>
+  videoPlaceholders?: Array<{id: string, x: number, y: number, width: number, height: number, name: string, progress?: number, processing?: number}>
   onUploadVideoAt?: (file: File, x: number, y: number) => void
   onBatchTransform?: (entries: TransformEntry[]) => void
   onAddPdfAt?: (id: string, x: number, y: number, src: string, width: number, height: number, name?: string, fileSize?: number, thumbnailSrc?: string) => void
@@ -376,7 +377,10 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
     pendingTrim: videoPendingTrim,
     pendingTrimStart: videoPendingTrimStart,
     pendingTrimEnd: videoPendingTrimEnd,
+    pendingTimer: videoPendingTimer,
     processingVideoId,
+    processingProgress: videoProcessingProgress,
+    cancelProcessing: cancelVideoProcessing,
     startCrop: startVideoCrop,
     setPendingCropRect: setVideoPendingCropRect,
     setPendingSpeed: setVideoPendingSpeed,
@@ -384,6 +388,7 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
     setPendingTrim: setVideoPendingTrim,
     setPendingTrimStart: setVideoPendingTrimStart,
     setPendingTrimEnd: setVideoPendingTrimEnd,
+    setPendingTimer: setVideoPendingTimer,
     applyOrCancelCrop: applyOrCancelVideoCrop,
   } = useVideoCropMode({ items, sceneId, isOffline, onUpdateItem })
 
@@ -1073,44 +1078,40 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
     for (const file of Array.from(files)) {
       // Handle image files
       if (file.type.startsWith('image/')) {
-        // Reject images larger than 25MB to prevent memory exhaustion
-        if (file.size > 25 * 1024 * 1024) {
-          console.warn(`Image too large (${(file.size / 1024 / 1024).toFixed(1)}MB), max 25MB`)
-          continue
-        }
-        const reader = new FileReader()
-        // Capture file info before async operations
-        const fileName = file.name
-        const fileSize = file.size
-        reader.onload = async (event) => {
-          const dataUrl = event.target?.result as string
-          const img = new window.Image()
-          img.onload = async () => {
-            const scaled = scaleImageToViewport(img.width, img.height)
-            // Extract filename without extension for the label
-            const name = fileName.replace(/\.[^/.]+$/, '')
-            const originalWidth = img.naturalWidth
-            const originalHeight = img.naturalHeight
-            // Generate item ID upfront so it matches the uploaded file
-            const itemId = uuidv4()
+        // Offset multiple files so they don't stack exactly
+        const x = canvasPos.x + offsetIndex * 20
+        const y = canvasPos.y + offsetIndex * 20
+        offsetIndex++
+        void (async () => {
+          let dims: { width: number; height: number }
+          try {
+            dims = await getImageDimensions(file)
+          } catch (err) {
+            console.error('Failed to read dropped image:', err)
+            return
+          }
+          const scaled = scaleImageToViewport(dims.width, dims.height)
+          // Extract filename without extension for the label
+          const name = file.name.replace(/\.[^/.]+$/, '')
+          // Generate item ID upfront so it matches the uploaded file
+          const itemId = uuidv4()
+          try {
+            // Upload the file itself right away (any size), rather than holding it as a data URL
+            startOperation()
+            const s3Url = await uploadImage(file, sceneId, itemId, file.name || `dropped-${Date.now()}.png`)
+            endOperation()
+            onAddImageAt(itemId, x, y, s3Url, scaled.width, scaled.height, name, dims.width, dims.height, file.size)
+          } catch (err) {
+            endOperation()
+            console.error('Failed to upload image, using data URL:', err)
+            // Fallback to data URL if upload fails
             try {
-              // Upload to S3 immediately to avoid storing large data URLs in memory
-              startOperation()
-              const s3Url = await uploadImage(dataUrl, sceneId, itemId, fileName || `dropped-${Date.now()}.png`)
-              endOperation()
-              // Offset multiple files so they don't stack exactly
-              onAddImageAt(itemId, canvasPos.x + offsetIndex * 20, canvasPos.y + offsetIndex * 20, s3Url, scaled.width, scaled.height, name, originalWidth, originalHeight, fileSize)
-            } catch (err) {
-              endOperation()
-              console.error('Failed to upload image, using data URL:', err)
-              // Fallback to data URL if upload fails
-              onAddImageAt(itemId, canvasPos.x + offsetIndex * 20, canvasPos.y + offsetIndex * 20, dataUrl, scaled.width, scaled.height, name, originalWidth, originalHeight, fileSize)
+              onAddImageAt(itemId, x, y, await readFileAsDataUrl(file), scaled.width, scaled.height, name, dims.width, dims.height, file.size)
+            } catch (readErr) {
+              console.error('Failed to read dropped image:', readErr)
             }
           }
-          img.src = dataUrl
-        }
-        reader.readAsDataURL(file)
-        offsetIndex++
+        })()
       }
       // Handle video files (if video support is enabled)
       else if (isVideoFile(file) && config.features.videoSupport) {
@@ -1121,16 +1122,15 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
       }
       // Handle PDF files
       else if (file.type === 'application/pdf' && onAddPdfAt) {
-        const reader = new FileReader()
-        const fileName = file.name
-        const fileSize = file.size
-        reader.onload = async (event) => {
-          const dataUrl = event.target?.result as string
+        const x = canvasPos.x + offsetIndex * 20
+        const y = canvasPos.y + offsetIndex * 20
+        offsetIndex++
+        void (async () => {
           const itemId = uuidv4()
-          const name = fileName.replace(/\.[^/.]+$/, '')
+          const name = file.name.replace(/\.[^/.]+$/, '')
           try {
             startOperation()
-            const s3Url = await uploadPdf(dataUrl, sceneId, itemId, fileName || `document-${Date.now()}.pdf`)
+            const s3Url = await uploadPdf(file, sceneId, itemId, file.name || `document-${Date.now()}.pdf`)
             let thumbnailSrc: string | undefined
             try {
               const proxyUrl = `/api/w/${ACTIVE_WORKSPACE}/scenes/${sceneId}/content-data?contentId=${itemId}&contentType=pdf`
@@ -1140,39 +1140,42 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
               console.error('Failed to generate/upload PDF thumbnail:', thumbErr)
             }
             endOperation()
-            onAddPdfAt(itemId, canvasPos.x + offsetIndex * 20, canvasPos.y + offsetIndex * 20, s3Url, 600, 700, name, fileSize, thumbnailSrc)
+            onAddPdfAt(itemId, x, y, s3Url, 600, 700, name, file.size, thumbnailSrc)
           } catch (err) {
             endOperation()
             console.error('Failed to upload PDF, using data URL:', err)
-            onAddPdfAt(itemId, canvasPos.x + offsetIndex * 20, canvasPos.y + offsetIndex * 20, dataUrl, 600, 700, name, fileSize)
+            try {
+              onAddPdfAt(itemId, x, y, await readFileAsDataUrl(file), 600, 700, name, file.size)
+            } catch (readErr) {
+              console.error('Failed to read dropped PDF:', readErr)
+            }
           }
-        }
-        reader.readAsDataURL(file)
-        offsetIndex++
+        })()
       }
       // Handle text files
       else if (onAddTextFileAt && (file.type === 'text/plain' || file.type === 'text/csv' || TEXT_FILE_EXTENSION_PATTERN.test(file.name))) {
-        const reader = new FileReader()
-        const fileName = file.name
-        const fileSize = file.size
-        const fileFormat = getTextFileFormat(fileName) || 'txt'
-        reader.onload = async (event) => {
-          const dataUrl = event.target?.result as string
+        const x = canvasPos.x + offsetIndex * 20
+        const y = canvasPos.y + offsetIndex * 20
+        offsetIndex++
+        void (async () => {
+          const fileFormat = getTextFileFormat(file.name) || 'txt'
           const itemId = uuidv4()
-          const name = fileName
+          const name = file.name
           try {
             startOperation()
-            const s3Url = await uploadTextFile(dataUrl, sceneId, itemId, fileName || `document-${Date.now()}.${fileFormat}`, fileFormat)
+            const s3Url = await uploadTextFile(file, sceneId, itemId, file.name || `document-${Date.now()}.${fileFormat}`, fileFormat)
             endOperation()
-            onAddTextFileAt(itemId, canvasPos.x + offsetIndex * 20, canvasPos.y + offsetIndex * 20, s3Url, 600, 500, name, fileSize, fileFormat)
+            onAddTextFileAt(itemId, x, y, s3Url, 600, 500, name, file.size, fileFormat)
           } catch (err) {
             endOperation()
             console.error('Failed to upload text file, using data URL:', err)
-            onAddTextFileAt(itemId, canvasPos.x + offsetIndex * 20, canvasPos.y + offsetIndex * 20, dataUrl, 600, 500, name, fileSize, fileFormat)
+            try {
+              onAddTextFileAt(itemId, x, y, await readFileAsDataUrl(file), 600, 500, name, file.size, fileFormat)
+            } catch (readErr) {
+              console.error('Failed to read dropped text file:', readErr)
+            }
           }
-        }
-        reader.readAsDataURL(file)
-        offsetIndex++
+        })()
       }
       // Handle 3D model files
       else if (isModel3DFile(file) && onAddModel3DAt) {
@@ -1888,7 +1891,11 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
               cornerRadius={4}
             />
             <Text
-              text={`Uploading ${ph.name}...`}
+              // Once the file is sent the server still has to store it (and transcode some formats)
+              text={ph.progress === undefined ? `Uploading ${ph.name}...`
+                : ph.progress < 100 ? `Uploading ${ph.name}... ${ph.progress}%`
+                  : ph.processing === undefined ? `Processing ${ph.name}...`
+                    : `Processing ${ph.name}... ${ph.processing}%`}
               width={ph.width}
               height={ph.height}
               align="center"
@@ -2665,6 +2672,7 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
             trim={videoPendingTrim}
             trimStart={videoPendingTrimStart}
             trimEnd={videoPendingTrimEnd}
+            timer={videoPendingTimer}
             stageScale={stageScale}
             stagePos={stagePos}
             onCropChange={setVideoPendingCropRect}
@@ -2673,6 +2681,7 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
             onTrimChange={setVideoPendingTrim}
             onTrimStartChange={setVideoPendingTrimStart}
             onTrimEndChange={setVideoPendingTrimEnd}
+            onTimerChange={setVideoPendingTimer}
           />
         )
       })()}
@@ -2691,7 +2700,8 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
             height={videoItem.height * scaleY}
             stageScale={stageScale}
             stagePos={stagePos}
-            message="Processing video..."
+            message={videoProcessingProgress === null ? 'Processing video...' : `Processing video... ${videoProcessingProgress}%`}
+            onCancel={cancelVideoProcessing}
           />
         )
       })()}

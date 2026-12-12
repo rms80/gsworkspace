@@ -5,7 +5,14 @@ import {
   ListObjectsV2Command,
   DeleteObjectCommand,
   HeadObjectCommand,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
 } from '@aws-sdk/client-s3'
+import * as fs from 'fs'
+import { Readable } from 'stream'
+import { pipeline } from 'stream/promises'
 import dotenv from 'dotenv'
 
 // Ensure env is loaded (may be called before index.ts loads it)
@@ -88,6 +95,108 @@ export async function saveToS3(
       throw new Error(`S3 PUT failed: ${response.status} ${response.statusText}`)
     }
   }
+}
+
+// Files up to this size go up in one request; larger ones in parts of at least this size
+const S3_PART_SIZE = 64 * 1024 * 1024
+// S3 allows at most this many parts in an upload
+const S3_MAX_PARTS = 10000
+
+/**
+ * Uploads a file from disk without reading it all into memory, then deletes it. Large files go up
+ * as a multipart upload, a part at a time (S3 takes at most 5 GB in a single request).
+ */
+export async function saveFileToS3(
+  key: string,
+  sourcePath: string,
+  contentType = 'application/octet-stream'
+): Promise<void> {
+  const { size } = await fs.promises.stat(sourcePath)
+
+  if (!s3Client) {
+    // Direct HTTP PUT for a public bucket, streamed from disk (a single request, so 5 GB at most)
+    const response = await fetch(getS3Url(key), {
+      method: 'PUT',
+      body: await fs.openAsBlob(sourcePath),
+      headers: { 'Content-Type': contentType },
+    })
+    if (!response.ok) {
+      throw new Error(`S3 PUT failed: ${response.status} ${response.statusText}`)
+    }
+  } else if (size <= S3_PART_SIZE) {
+    await s3Client.send(
+      new PutObjectCommand({
+        Bucket: BUCKET_NAME,
+        Key: key,
+        Body: fs.createReadStream(sourcePath),
+        ContentLength: size,
+        ContentType: contentType,
+      })
+    )
+  } else {
+    const partSize = Math.max(S3_PART_SIZE, Math.ceil(size / S3_MAX_PARTS))
+    const { UploadId } = await s3Client.send(
+      new CreateMultipartUploadCommand({ Bucket: BUCKET_NAME, Key: key, ContentType: contentType })
+    )
+    const handle = await fs.promises.open(sourcePath, 'r')
+    try {
+      const parts: Array<{ ETag?: string; PartNumber: number }> = []
+      const buffer = Buffer.alloc(partSize)
+      for (let offset = 0, partNumber = 1; offset < size; offset += partSize, partNumber++) {
+        const length = Math.min(partSize, size - offset)
+        let filled = 0
+        while (filled < length) {
+          const { bytesRead } = await handle.read(buffer, filled, length - filled, offset + filled)
+          if (bytesRead === 0) throw new Error(`Unexpected end of file: ${sourcePath}`)
+          filled += bytesRead
+        }
+        const { ETag } = await s3Client.send(
+          new UploadPartCommand({
+            Bucket: BUCKET_NAME,
+            Key: key,
+            UploadId,
+            PartNumber: partNumber,
+            Body: buffer.subarray(0, length),
+            ContentLength: length,
+          })
+        )
+        parts.push({ ETag, PartNumber: partNumber })
+      }
+      await s3Client.send(
+        new CompleteMultipartUploadCommand({
+          Bucket: BUCKET_NAME,
+          Key: key,
+          UploadId,
+          MultipartUpload: { Parts: parts },
+        })
+      )
+    } catch (error) {
+      // Don't leave the parts sent so far stored (and billed) in the bucket
+      await s3Client.send(new AbortMultipartUploadCommand({ Bucket: BUCKET_NAME, Key: key, UploadId })).catch(() => {})
+      throw error
+    } finally {
+      await handle.close()
+    }
+  }
+
+  await fs.promises.unlink(sourcePath)
+}
+
+/** Downloads an object to a file without holding it in memory. Returns false if there's no such object. */
+export async function downloadFromS3ToFile(key: string, destPath: string): Promise<boolean> {
+  // Objects are publicly readable (as loadAsBuffer relies on too)
+  const response = await fetch(getS3Url(key))
+  if (response.status === 404 || response.status === 403) return false
+  if (!response.ok || !response.body) {
+    throw new Error(`S3 GET failed: ${response.status} ${response.statusText}`)
+  }
+  try {
+    await pipeline(Readable.fromWeb(response.body as import('stream/web').ReadableStream), fs.createWriteStream(destPath))
+  } catch (error) {
+    await fs.promises.rm(destPath, { force: true })
+    throw error
+  }
+  return true
 }
 
 export async function loadFromS3(key: string): Promise<string | null> {

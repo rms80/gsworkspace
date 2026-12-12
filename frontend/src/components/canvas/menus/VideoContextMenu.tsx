@@ -140,6 +140,7 @@ export default function VideoContextMenu({
       cropSrcFileSize: undefined,
       speedFactor: undefined,
       removeAudio: undefined,
+      timer: undefined,
     })
     onClose()
   }
@@ -199,9 +200,9 @@ export default function VideoContextMenu({
         onMouseLeave={(e) => (e.currentTarget.style.background = 'none')}
         title={isOffline ? 'Edit unavailable in offline mode' : undefined}
       >
-        {(videoItem?.cropRect || videoItem?.speedFactor || videoItem?.removeAudio) ? 'Modify Edits' : 'Edit'}
+        {(videoItem?.cropRect || videoItem?.speedFactor || videoItem?.removeAudio || videoItem?.timer) ? 'Modify Edits' : 'Edit'}
       </button>
-      {(videoItem?.cropRect || videoItem?.speedFactor || videoItem?.removeAudio) && (
+      {(videoItem?.cropRect || videoItem?.speedFactor || videoItem?.removeAudio || videoItem?.timer) && (
         <button
           onClick={handleRemoveCrop}
           style={buttonStyle}

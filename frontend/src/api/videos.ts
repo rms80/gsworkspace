@@ -1,4 +1,6 @@
 import { ACTIVE_WORKSPACE } from './workspace'
+import type { VideoTimer } from '../types'
+import { postUploadForm, postUploadFormWithProgress, postWithProgress } from './upload'
 
 const API_BASE = `/api/w/${ACTIVE_WORKSPACE}/items`
 
@@ -6,13 +8,18 @@ export interface UploadVideoResult {
   success: boolean
   url: string
   transcoded?: boolean
+  /** Size of the stored file, which differs from the uploaded one's if it was transcoded */
+  fileSize?: number
 }
 
 /**
  * Upload a video file to storage and return the result.
- * Uses multipart/form-data for efficient upload (no base64 overhead).
+ * Uses multipart/form-data, streamed to disk on the server, so the file can be any size.
  * In offline mode, stores in IndexedDB and returns a blob URL.
- * Non-browser-native formats (e.g. MKV) are transcoded to MP4 on the server.
+ * The server stores videos as MP4: other formats, and MP4s over 50 MB, are transcoded.
+ * @param onProgress - Called with how much of the file has been sent, from 0 to 1. At 1 the
+ *   server still has to store (and maybe transcode) it before the upload finishes.
+ * @param onProcessing - Called with how far along the server is with transcoding it, from 0 to 1
  */
 export async function uploadVideo(
   file: File,
@@ -20,6 +27,8 @@ export async function uploadVideo(
   itemId: string,
   isOffline: boolean = false,
   isCrop: boolean = false,
+  onProgress?: (fraction: number) => void,
+  onProcessing?: (fraction: number) => void,
 ): Promise<UploadVideoResult> {
   if (isOffline) {
     // In offline mode, create a blob URL for local playback
@@ -32,22 +41,14 @@ export async function uploadVideo(
   formData.append('itemId', itemId)
   if (isCrop) formData.append('isCrop', 'true')
 
-  const response = await fetch(`${API_BASE}/upload-video`, {
-    method: 'POST',
-    body: formData,
-    // Don't set Content-Type header - browser sets it with boundary automatically
-  })
-
-  if (!response.ok) {
-    throw new Error(`Failed to upload video: ${response.statusText}`)
-  }
-
-  const result: UploadVideoResult = await response.json()
-  return result
+  const url = `${API_BASE}/upload-video`
+  return onProgress
+    ? postUploadFormWithProgress<UploadVideoResult>(url, formData, 'video', { onUpload: onProgress, onProcessing })
+    : postUploadForm<UploadVideoResult>(url, formData, 'video')
 }
 
 /**
- * Process a video on the server (crop, speed change, audio removal, and/or trim) and save to storage.
+ * Process a video on the server (crop, speed change, audio removal, trim and/or timer) and save to storage.
  * After success, use getContentUrl(sceneId, videoId, 'video', 'mp4', true) to get the processed video URL.
  * @param extension - The original video file extension (e.g., 'mp4', 'mov', 'webm')
  */
@@ -58,9 +59,25 @@ export async function cropVideo(
   speed?: number,
   removeAudio?: boolean,
   trim?: { start: number; end: number },
-  extension?: string
+  extension?: string,
+  timer?: VideoTimer,
+  /** Called with how far along the server is with rendering it, from 0 to 1 */
+  onProgress?: (fraction: number) => void,
+  /** Aborting it cancels the processing on the server (with onProgress only) */
+  signal?: AbortSignal
 ): Promise<{ fileSize: number }> {
-  const requestBody = { sceneId, videoId, cropRect, speed, removeAudio, trim, extension }
+  const requestBody = { sceneId, videoId, cropRect, speed, removeAudio, trim, extension, timer }
+  if (onProgress) {
+    try {
+      return await postWithProgress<{ fileSize: number }>(
+        `${API_BASE}/crop-video`, requestBody, 'Failed to process video', { onProcessing: onProgress, signal }
+      )
+    } catch (err) {
+      if (signal?.aborted) throw err
+      console.error('cropVideo failed:', { error: err, request: { sceneId, videoId, cropRect, speed, removeAudio, trim, timer } })
+      throw err
+    }
+  }
   const response = await fetch(`${API_BASE}/crop-video`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -75,7 +92,7 @@ export async function cropVideo(
     console.error('cropVideo failed:', {
       status: response.status,
       error: errorDetail,
-      request: { sceneId, videoId, cropRect, speed, removeAudio, trim },
+      request: { sceneId, videoId, cropRect, speed, removeAudio, trim, timer },
     })
     throw new Error(`Failed to process video: ${errorDetail}`)
   }

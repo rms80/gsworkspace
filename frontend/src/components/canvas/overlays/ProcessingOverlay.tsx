@@ -6,6 +6,8 @@ interface ProcessingOverlayProps {
   stageScale: number
   stagePos: { x: number; y: number }
   message?: string
+  /** Shows a Cancel button that calls this */
+  onCancel?: () => void
 }
 
 /**
@@ -19,6 +21,7 @@ export default function ProcessingOverlay({
   stageScale,
   stagePos,
   message = 'Processing video...',
+  onCancel,
 }: ProcessingOverlayProps) {
   const displayWidth = width * stageScale
   const displayHeight = height * stageScale
@@ -63,6 +66,26 @@ export default function ProcessingOverlay({
       >
         {message}
       </div>
+      {onCancel && (
+        <button
+          onClick={onCancel}
+          style={{
+            marginTop: 12,
+            padding: '4px 14px',
+            backgroundColor: '#333',
+            color: 'white',
+            border: '1px solid #777',
+            borderRadius: 4,
+            fontSize: 13,
+            fontFamily: 'system-ui, sans-serif',
+            cursor: 'pointer',
+            // The overlay itself lets clicks through
+            pointerEvents: 'auto',
+          }}
+        >
+          Cancel
+        </button>
+      )}
       <style>
         {`
           @keyframes spin {

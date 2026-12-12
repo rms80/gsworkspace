@@ -1,5 +1,6 @@
 import { validateUuid } from '../utils/validation'
 import { ACTIVE_WORKSPACE } from './workspace'
+import { UploadSource, buildUploadForm, postUploadForm } from './upload'
 
 const API_BASE = `/api/w/${ACTIVE_WORKSPACE}/items`
 
@@ -8,11 +9,6 @@ export interface UploadImageResult {
   url: string
 }
 
-/**
- * Upload an image data URL to S3 and return the S3 URL.
- * This is called immediately on paste/drop to avoid storing
- * large data URLs in memory and history.
- */
 export interface CropImageResult {
   url: string
   fileSize: number
@@ -141,8 +137,13 @@ export async function discardGifPreview(previewId: string): Promise<void> {
   })
 }
 
+/**
+ * Upload an image (a file, or a data URL of one) to storage and return its URL.
+ * This is called immediately on paste/drop to avoid storing
+ * large data URLs in memory and history.
+ */
 export async function uploadImage(
-  dataUrl: string,
+  image: UploadSource,
   sceneId: string,
   itemId: string,
   filename: string = 'image.png',
@@ -150,15 +151,8 @@ export async function uploadImage(
 ): Promise<string> {
   validateUuid(sceneId, 'scene ID')
   validateUuid(itemId, 'item ID')
-  const response = await fetch(`${API_BASE}/upload-image`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ imageData: dataUrl, sceneId, itemId, filename, isCrop }),
-  })
-  if (!response.ok) {
-    throw new Error(`Failed to upload image: ${response.statusText}`)
-  }
-  const result: UploadImageResult = await response.json()
+  const formData = await buildUploadForm('file', image, filename, { sceneId, itemId, filename, isCrop })
+  const result = await postUploadForm<UploadImageResult>(`${API_BASE}/upload-image`, formData, 'image')
   return result.url
 }
 

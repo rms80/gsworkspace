@@ -84,6 +84,7 @@ Copy `.env.example` to `.env` in the backend directory and fill in:
 - Major work (eg a top-level TODO task) should always be done in a feature branch
 - Never merge a feature branch back into main automatically, always ask me for confirmation
 - Don't commit until the user has tested the change
+- The user tests UI changes in the browser themselves. Don't try to open or drive a browser to verify UI work; check what you can without one (type-check, build, scripted API tests) and hand over.
 
 - Do not push the main branch unless I tell you to. Also before pushing to the main branch, run a full npm build to catch any errors.
 

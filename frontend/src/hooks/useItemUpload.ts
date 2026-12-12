@@ -1,6 +1,7 @@
 import { useState, useCallback } from 'react'
 import { v4 as uuidv4 } from 'uuid'
-import { uploadImage } from '../api/images'
+import { uploadImage, getImageDimensions } from '../api/images'
+import { readFileAsDataUrl } from '../utils/fileRead'
 import { uploadVideo, getVideoDimensionsSafe, getVideoDimensionsFromUrl } from '../api/videos'
 import { uploadPdf, uploadPdfThumbnail } from '../api/pdfs'
 import { uploadTextFile } from '../api/textfiles'
@@ -17,6 +18,10 @@ export type VideoPlaceholder = {
   width: number
   height: number
   name: string
+  /** Percent of the file sent so far; at 100 the server is storing (or transcoding) it */
+  progress?: number
+  /** Percent of the transcode done, once the server is transcoding it */
+  processing?: number
 }
 
 interface UseItemUploadDeps {
@@ -41,33 +46,47 @@ export function useItemUpload(deps: UseItemUploadDeps) {
 
   const [videoPlaceholders, setVideoPlaceholders] = useState<VideoPlaceholder[]>([])
 
+  // Reports a video upload's progress on its placeholder: the upload, or then the transcode
+  const placeholderReporter = useCallback((itemId: string, field: 'progress' | 'processing') => {
+    let lastPercent = -1
+    return (fraction: number) => {
+      const percent = Math.floor(fraction * 100)
+      if (percent === lastPercent) return
+      lastPercent = percent
+      setVideoPlaceholders(prev => prev.map(p => (p.id === itemId ? { ...p, [field]: percent } : p)))
+    }
+  }, [])
+  const placeholderProgress = useCallback((itemId: string) => placeholderReporter(itemId, 'progress'), [placeholderReporter])
+  const placeholderProcessing = useCallback((itemId: string) => placeholderReporter(itemId, 'processing'), [placeholderReporter])
+
   const handleAddImage = useCallback(async (file: File) => {
     if (!activeSceneId) return
 
     // Generate item ID upfront so it matches the uploaded file
     const itemId = uuidv4()
 
-    // Read file as data URL to get dimensions and upload
-    const reader = new FileReader()
-    reader.onload = async (event) => {
-      const dataUrl = event.target?.result as string
-      const img = new Image()
-      img.onload = async () => {
-        try {
-          startOperation()
-          const s3Url = await uploadImage(dataUrl, activeSceneId, itemId, file.name || 'image.png')
-          endOperation()
-          addImageItem(itemId, s3Url, img.width, img.height)
-        } catch (err) {
-          endOperation()
-          console.error('Failed to upload image:', err)
-          // Fall back to data URL
-          addImageItem(itemId, dataUrl, img.width, img.height)
-        }
-      }
-      img.src = dataUrl
+    let dims: { width: number; height: number }
+    try {
+      dims = await getImageDimensions(file)
+    } catch (err) {
+      console.error('Failed to read image:', err)
+      return
     }
-    reader.readAsDataURL(file)
+    try {
+      startOperation()
+      const s3Url = await uploadImage(file, activeSceneId, itemId, file.name || 'image.png')
+      endOperation()
+      addImageItem(itemId, s3Url, dims.width, dims.height)
+    } catch (err) {
+      endOperation()
+      console.error('Failed to upload image:', err)
+      // Fall back to data URL
+      try {
+        addImageItem(itemId, await readFileAsDataUrl(file), dims.width, dims.height)
+      } catch (readErr) {
+        console.error('Failed to read image:', readErr)
+      }
+    }
   }, [activeSceneId, addImageItem, startOperation, endOperation])
 
   const handleAddVideo = useCallback(async (file: File) => {
@@ -93,7 +112,7 @@ export function useItemUpload(deps: UseItemUploadDeps) {
 
       startOperation()
       try {
-        const result = await uploadVideo(file, activeSceneId!, itemId, isOffline)
+        const result = await uploadVideo(file, activeSceneId!, itemId, isOffline, false, placeholderProgress(itemId), placeholderProcessing(itemId))
         endOperation()
 
         // If client-side dims failed (e.g. MKV), get them from the transcoded URL
@@ -103,7 +122,7 @@ export function useItemUpload(deps: UseItemUploadDeps) {
         }
 
         const name = file.name.replace(/\.[^/.]+$/, '')
-        addVideoItem(itemId, result.url, dimensions.width, dimensions.height, name, dimensions.fileSize)
+        addVideoItem(itemId, result.url, dimensions.width, dimensions.height, name, result.fileSize ?? dimensions.fileSize)
       } catch (error) {
         endOperation()
         console.error('Failed to add video:', error)
@@ -115,62 +134,64 @@ export function useItemUpload(deps: UseItemUploadDeps) {
       console.error('Failed to add video:', error)
       alert('Failed to add video. Please try again.')
     }
-  }, [isOffline, activeSceneId, addVideoItem, startOperation, endOperation])
+  }, [isOffline, activeSceneId, addVideoItem, startOperation, endOperation, placeholderProgress, placeholderProcessing])
 
   const handleAddTextFile = useCallback(async (file: File) => {
     if (!activeSceneId) return
 
     const itemId = uuidv4()
-    const reader = new FileReader()
-    reader.onload = async (event) => {
-      const dataUrl = event.target?.result as string
-      const name = file.name
-      const fileSize = file.size
-      const fileFormat = getTextFileFormat(file.name) || 'txt'
+    const name = file.name
+    const fileSize = file.size
+    const fileFormat = getTextFileFormat(file.name) || 'txt'
+    const x = 400 + Math.random() * 200
+    const y = 300 + Math.random() * 200
+    try {
+      startOperation()
+      const s3Url = await uploadTextFile(file, activeSceneId, itemId, file.name || `document-${Date.now()}.${fileFormat}`, fileFormat)
+      endOperation()
+      addTextFileAt(itemId, x, y, s3Url, 600, 500, name, fileSize, fileFormat)
+    } catch (err) {
+      endOperation()
+      console.error('Failed to upload text file:', err)
       try {
-        startOperation()
-        const s3Url = await uploadTextFile(dataUrl, activeSceneId, itemId, file.name || `document-${Date.now()}.${fileFormat}`, fileFormat)
-        endOperation()
-        addTextFileAt(itemId, 400 + Math.random() * 200, 300 + Math.random() * 200, s3Url, 600, 500, name, fileSize, fileFormat)
-      } catch (err) {
-        endOperation()
-        console.error('Failed to upload text file:', err)
-        addTextFileAt(itemId, 400 + Math.random() * 200, 300 + Math.random() * 200, dataUrl, 600, 500, name, fileSize, fileFormat)
+        addTextFileAt(itemId, x, y, await readFileAsDataUrl(file), 600, 500, name, fileSize, fileFormat)
+      } catch (readErr) {
+        console.error('Failed to read text file:', readErr)
       }
     }
-    reader.readAsDataURL(file)
   }, [activeSceneId, addTextFileAt, startOperation, endOperation])
 
   const handleAddPdf = useCallback(async (file: File) => {
     if (!activeSceneId) return
 
     const itemId = uuidv4()
-    const reader = new FileReader()
-    reader.onload = async (event) => {
-      const dataUrl = event.target?.result as string
-      const name = file.name.replace(/\.[^/.]+$/, '')
-      const fileSize = file.size
+    const name = file.name.replace(/\.[^/.]+$/, '')
+    const fileSize = file.size
+    const x = 400 + Math.random() * 200
+    const y = 300 + Math.random() * 200
+    try {
+      startOperation()
+      const s3Url = await uploadPdf(file, activeSceneId, itemId, file.name || 'document.pdf')
+      // Generate and upload thumbnail via content-data proxy (avoids CORS with S3)
+      let thumbnailSrc: string | undefined
       try {
-        startOperation()
-        const s3Url = await uploadPdf(dataUrl, activeSceneId, itemId, file.name || 'document.pdf')
-        // Generate and upload thumbnail via content-data proxy (avoids CORS with S3)
-        let thumbnailSrc: string | undefined
-        try {
-          const proxyUrl = `/api/w/${ACTIVE_WORKSPACE}/scenes/${activeSceneId}/content-data?contentId=${itemId}&contentType=pdf`
-          const thumb = await renderPdfPageToDataUrl(proxyUrl, 1, PDF_MINIMIZED_HEIGHT * 4)
-          thumbnailSrc = await uploadPdfThumbnail(thumb.dataUrl, activeSceneId, itemId)
-        } catch (thumbErr) {
-          console.error('Failed to generate/upload PDF thumbnail:', thumbErr)
-        }
-        endOperation()
-        addPdfAt(itemId, 400 + Math.random() * 200, 300 + Math.random() * 200, s3Url, 600, 700, name, fileSize, thumbnailSrc)
-      } catch (err) {
-        endOperation()
-        console.error('Failed to upload PDF:', err)
-        addPdfAt(itemId, 400 + Math.random() * 200, 300 + Math.random() * 200, dataUrl, 600, 700, name, fileSize)
+        const proxyUrl = `/api/w/${ACTIVE_WORKSPACE}/scenes/${activeSceneId}/content-data?contentId=${itemId}&contentType=pdf`
+        const thumb = await renderPdfPageToDataUrl(proxyUrl, 1, PDF_MINIMIZED_HEIGHT * 4)
+        thumbnailSrc = await uploadPdfThumbnail(thumb.dataUrl, activeSceneId, itemId)
+      } catch (thumbErr) {
+        console.error('Failed to generate/upload PDF thumbnail:', thumbErr)
+      }
+      endOperation()
+      addPdfAt(itemId, x, y, s3Url, 600, 700, name, fileSize, thumbnailSrc)
+    } catch (err) {
+      endOperation()
+      console.error('Failed to upload PDF:', err)
+      try {
+        addPdfAt(itemId, x, y, await readFileAsDataUrl(file), 600, 700, name, fileSize)
+      } catch (readErr) {
+        console.error('Failed to read PDF:', readErr)
       }
     }
-    reader.readAsDataURL(file)
   }, [activeSceneId, addPdfAt, startOperation, endOperation])
 
   const handleAddModel3D = useCallback(async (file: File) => {
@@ -233,7 +254,7 @@ export function useItemUpload(deps: UseItemUploadDeps) {
 
       startOperation()
       try {
-        const result = await uploadVideo(file, activeSceneId!, itemId, isOffline)
+        const result = await uploadVideo(file, activeSceneId!, itemId, isOffline, false, placeholderProgress(itemId), placeholderProcessing(itemId))
         endOperation()
 
         if (!dimensions) {
@@ -242,7 +263,7 @@ export function useItemUpload(deps: UseItemUploadDeps) {
         }
 
         const name = file.name.replace(/\.[^/.]+$/, '')
-        addVideoAt(itemId, x, y, result.url, dimensions.width, dimensions.height, name, dimensions.fileSize)
+        addVideoAt(itemId, x, y, result.url, dimensions.width, dimensions.height, name, result.fileSize ?? dimensions.fileSize)
       } catch (err) {
         console.error('Video upload failed:', file.name, err)
         endOperation()
@@ -252,7 +273,7 @@ export function useItemUpload(deps: UseItemUploadDeps) {
     } catch (error) {
       console.error('Failed to process video:', error)
     }
-  }, [isOffline, activeSceneId, addVideoAt, startOperation, endOperation])
+  }, [isOffline, activeSceneId, addVideoAt, startOperation, endOperation, placeholderProgress, placeholderProcessing])
 
   return {
     videoPlaceholders,

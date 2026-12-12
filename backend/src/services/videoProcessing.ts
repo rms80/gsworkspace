@@ -1,15 +1,79 @@
 import ffmpeg from 'fluent-ffmpeg'
+import * as fs from 'fs'
+import { fileURLToPath } from 'url'
+import { encodeH264 } from './videoEncoder.js'
+
+/**
+ * The font the timer is drawn in (the video editor shows it in the same one, from
+ * /api/fonts/timer.ttf): DejaVu Sans Bold's digits, with the colon centred on their height.
+ * Built by assets/fonts/make-timer-font.py.
+ */
+export const TIMER_FONT_PATH = fileURLToPath(new URL('../../assets/fonts/GswsTimer-Bold.ttf', import.meta.url))
+
+/**
+ * A running timer drawn on the video, showing the time in the original video. It's placed relative
+ * to the top-right corner of the crop (or of the frame), in source video pixels.
+ */
+export interface VideoTimer {
+  /** From the crop's right edge to the right edge of the text */
+  right: number
+  /** From the crop's top edge to the top of the digits */
+  top: number
+  fontSize: number
+  /** #rrggbb */
+  color: string
+}
 
 export interface VideoEdits {
   cropRect?: { x: number; y: number; width: number; height: number }
   speed?: number
   removeAudio?: boolean
   trim?: { start: number; end: number }
+  timer?: VideoTimer
 }
 
 export function hasVideoEdits(edits: VideoEdits): boolean {
   const hasTrim = !!edits.trim && (edits.trim.start > 0 || edits.trim.end > 0)
-  return !!edits.cropRect || (!!edits.speed && edits.speed !== 1) || !!edits.removeAudio || hasTrim
+  return !!edits.cropRect || (!!edits.speed && edits.speed !== 1) || !!edits.removeAudio || hasTrim || !!edits.timer
+}
+
+/** A timer from a request body, or undefined if there is none or it isn't valid */
+export function parseTimer(input: unknown): VideoTimer | undefined {
+  if (!input || typeof input !== 'object') return undefined
+  const { right, top, fontSize, color } = input as Record<string, unknown>
+  if (![right, top, fontSize].every((n) => typeof n === 'number' && Number.isFinite(n))) return undefined
+  if (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color)) return undefined
+  if ((fontSize as number) < 1 || (fontSize as number) > 4000) return undefined
+  return { right: right as number, top: top as number, fontSize: fontSize as number, color }
+}
+
+/** A path as a value in an ffmpeg filter description */
+const filterPath = (p: string) => `'${p.replace(/\\/g, '/').replace(/:/g, '\\:')}'`
+
+/**
+ * The drawtext filter for a timer, and the text file it reads (written here; the caller deletes
+ * it). The text is the time in the original video: the frame's time plus timeOffset (what was
+ * trimmed off the start). It reads minutes:seconds:hundredths, or seconds:hundredths for a
+ * video under a minute, matching formatTimerText in the frontend's VideoTimerBox.
+ */
+function timerFilter(timer: VideoTimer, timeOffset: number, videoDuration: number, textFile: string): string {
+  // Whole hundredths of a second, nudged so a time like 1.01 doesn't fall to 1.00 in floating point
+  const hundredths = `floor((t+${timeOffset})*100+0.0001)`
+  let text = `%{eif:mod(floor(${hundredths}/100),60):d:2}:%{eif:mod(${hundredths},100):d:2}`
+  if (videoDuration >= 60) {
+    const minuteDigits = Math.max(2, String(Math.floor(videoDuration / 60)).length)
+    text = `%{eif:floor(${hundredths}/6000):d:${minuteDigits}}:${text}`
+  }
+  // In a file, so the expressions don't need escaping for the filter description
+  fs.writeFileSync(textFile, text)
+  return [
+    `drawtext=fontfile=${filterPath(TIMER_FONT_PATH)}`,
+    `textfile=${filterPath(textFile)}`,
+    `fontsize=${Math.max(1, Math.round(timer.fontSize))}`,
+    `fontcolor=0x${timer.color.slice(1)}`,
+    `x=w-text_w-${Math.round(timer.right)}`,
+    `y=${Math.round(timer.top)}`,
+  ].join(':')
 }
 
 /** atempo only supports 0.5-2.0 per filter, so chain filters for extreme speeds */
@@ -37,28 +101,102 @@ function cropFilter(cropRect: NonNullable<VideoEdits['cropRect']>): string {
   return `crop=${width}:${height}:${x}:${y}`
 }
 
-function runCommand(cmd: ffmpeg.FfmpegCommand, output: string): Promise<void> {
+export type ProgressCallback = (fraction: number) => void
+
+/** Seconds in an ffmpeg time mark, HH:MM:SS.xx */
+function timemarkSeconds(timemark: unknown): number {
+  if (typeof timemark !== 'string') return NaN
+  const parts = timemark.split(':').map(Number)
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return NaN
+  return parts[0] * 3600 + parts[1] * 60 + parts[2]
+}
+
+/**
+ * Reports an ffmpeg command's progress, as the fraction of outputDuration (seconds of video it
+ * will write) written so far.
+ */
+export function reportProgress(cmd: ffmpeg.FfmpegCommand, outputDuration: number, onProgress?: ProgressCallback): void {
+  if (!onProgress || !(outputDuration > 0)) return
+  cmd.on('progress', (progress: { timemark?: string }) => {
+    const seconds = timemarkSeconds(progress.timemark)
+    if (seconds >= 0) onProgress(Math.min(1, seconds / outputDuration))
+  })
+}
+
+/** Runs an ffmpeg command writing to output. Aborting the signal kills it, and the run fails. */
+function runCommand(
+  cmd: ffmpeg.FfmpegCommand, output: string, outputDuration = 0, onProgress?: ProgressCallback, signal?: AbortSignal
+): Promise<void> {
   return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('Cancelled'))
+    const kill = () => cmd.kill('SIGKILL')
+    signal?.addEventListener('abort', kill)
+    reportProgress(cmd, outputDuration, onProgress)
     cmd.output(output)
-      .on('end', () => resolve())
-      .on('error', (err) => reject(err))
+      .on('end', () => { signal?.removeEventListener('abort', kill); resolve() })
+      .on('error', (err) => { signal?.removeEventListener('abort', kill); reject(err) })
       .run()
   })
 }
 
 /**
- * Renders a video's edits (trim, crop, speed, audio removal) from inputPath to outputPath (mp4).
- * intermediatePath is used when trim is combined with a speed change.
+ * Renders a video's edits (trim, crop, timer, speed, audio removal) from inputPath to outputPath
+ * (mp4). intermediatePath is used when trim is combined with a speed change. onProgress is told
+ * how far along the whole render is, from 0 to 1. Aborting the signal stops the render (killing
+ * ffmpeg) and fails it; the caller removes outputPath and intermediatePath as after any failure.
  */
 export async function applyVideoEdits(
   inputPath: string,
   outputPath: string,
   intermediatePath: string,
-  edits: VideoEdits
+  edits: VideoEdits,
+  onProgress?: ProgressCallback,
+  signal?: AbortSignal
 ): Promise<void> {
-  const { cropRect, speed, removeAudio, trim } = edits
+  const timerTextFile = `${intermediatePath}.timer.txt`
+  try {
+    await encodeH264('standard', (videoOptions) =>
+      renderVideoEdits(inputPath, outputPath, intermediatePath, timerTextFile, edits, videoOptions, onProgress, signal),
+    // A render that was stopped isn't tried again in software
+    () => !signal?.aborted)
+  } finally {
+    fs.rmSync(timerTextFile, { force: true })
+  }
+}
+
+async function renderVideoEdits(
+  inputPath: string,
+  outputPath: string,
+  intermediatePath: string,
+  timerTextFile: string,
+  edits: VideoEdits,
+  videoOptions: string[],
+  onProgress?: ProgressCallback,
+  signal?: AbortSignal
+): Promise<void> {
+  const { cropRect, speed, removeAudio, trim, timer } = edits
   const hasTrim = !!trim && (trim.start > 0 || trim.end > 0)
   const effectiveSpeed = speed && speed !== 1 ? speed : null
+
+  // The crop and the timer, in that order: the timer is placed in the cropped frame, and drawn
+  // before any speed change so it counts the original video's time. Trimming restarts the frame
+  // times at 0, so what was trimmed off the start is added back.
+  const frameFilters: string[] = []
+  if (cropRect) frameFilters.push(cropFilter(cropRect))
+  // The video's length: the timer's format depends on it, and progress is measured against it
+  let videoDuration = 0
+  if (timer) {
+    videoDuration = (await probeVideo(inputPath)).duration
+  } else if (onProgress) {
+    videoDuration = await probeVideo(inputPath).then((probe) => probe.duration, () => 0)
+  }
+  const trimmedOff = hasTrim && trim && trim.start > 0 ? trim.start : 0
+  if (timer) {
+    frameFilters.push(timerFilter(timer, trimmedOff, videoDuration, timerTextFile))
+  }
+  // How much video is kept, before any speed change
+  const keptEnd = hasTrim && trim && trim.end > 0 ? Math.min(trim.end, videoDuration || trim.end) : videoDuration
+  const keptDuration = Math.max(0, keptEnd - trimmedOff)
 
   const applyTrim = (cmd: ffmpeg.FfmpegCommand) => {
     if (!trim) return
@@ -85,16 +223,19 @@ export async function applyVideoEdits(
     // Output to intermediate if we need speed pass, otherwise directly to output
     const cmd = ffmpeg(inputPath)
     applyTrim(cmd)
-    if (cropRect) {
-      cmd.videoFilter([cropFilter(cropRect)])
+    if (frameFilters.length > 0) {
+      cmd.videoFilter(frameFilters)
     }
-    cmd.outputOptions(['-c:v', 'libx264', '-preset', 'fast', '-crf', '23', '-movflags', '+faststart'])
+    cmd.outputOptions([...videoOptions, '-movflags', '+faststart'])
     if (removeAudio) {
       cmd.noAudio()
     } else {
       cmd.outputOptions(['-c:a', 'aac', '-b:a', '128k'])
     }
-    await runCommand(cmd, needsSpeedPass ? intermediatePath : outputPath)
+    // The first of two passes counts as the first half
+    const passes = needsSpeedPass ? 2 : 1
+    await runCommand(cmd, needsSpeedPass ? intermediatePath : outputPath, keptDuration,
+      onProgress && ((fraction) => onProgress(fraction / passes)), signal)
 
     // PASS 2: Apply speed change (only if needed)
     if (needsSpeedPass && effectiveSpeed) {
@@ -106,18 +247,16 @@ export async function applyVideoEdits(
       } else {
         cmd2.noAudio()
       }
-      cmd2.outputOptions(['-c:v', 'libx264', '-preset', 'fast', '-crf', '23', '-movflags', '+faststart'])
-      await runCommand(cmd2, outputPath)
+      cmd2.outputOptions([...videoOptions, '-movflags', '+faststart'])
+      await runCommand(cmd2, outputPath, keptDuration / effectiveSpeed,
+        onProgress && ((fraction) => onProgress(0.5 + fraction / 2)), signal)
     }
     return
   }
 
   // Single pass: no trim, or no speed change
-  const videoFilters: string[] = []
+  const videoFilters: string[] = [...frameFilters]
   const audioFilters: string[] = []
-  if (cropRect) {
-    videoFilters.push(cropFilter(cropRect))
-  }
   if (effectiveSpeed) {
     videoFilters.push(`setpts=PTS/${effectiveSpeed}`)
     audioFilters.push(...atempoChain(effectiveSpeed))
@@ -129,7 +268,7 @@ export async function applyVideoEdits(
   if (videoFilters.length > 0) {
     cmd.videoFilter(videoFilters)
   }
-  cmd.outputOptions(['-c:v', 'libx264', '-preset', 'fast', '-crf', '23', '-movflags', '+faststart'])
+  cmd.outputOptions([...videoOptions, '-movflags', '+faststart'])
 
   // Handle audio: remove, re-encode for speed change, or copy
   if (removeAudio) {
@@ -142,7 +281,7 @@ export async function applyVideoEdits(
   } else {
     cmd.outputOptions(['-c:a', 'copy'])
   }
-  await runCommand(cmd, outputPath)
+  await runCommand(cmd, outputPath, keptDuration / (effectiveSpeed ?? 1), onProgress, signal)
 }
 
 export interface VideoProbe {
@@ -182,10 +321,12 @@ export function probeVideo(filePath: string): Promise<VideoProbe> {
 
 /** Scales a video to exactly width×height (even dimensions for H.264). Audio is copied. */
 export async function resizeVideo(inputPath: string, outputPath: string, width: number, height: number, nearest: boolean): Promise<void> {
-  const cmd = ffmpeg(inputPath)
-    .videoFilter([`scale=${width}:${height}:flags=${nearest ? 'neighbor' : 'lanczos'}`, 'setsar=1'])
-    .outputOptions(['-c:v', 'libx264', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-c:a', 'copy'])
-  await runCommand(cmd, outputPath)
+  await encodeH264('high', (videoOptions) => {
+    const cmd = ffmpeg(inputPath)
+      .videoFilter([`scale=${width}:${height}:flags=${nearest ? 'neighbor' : 'lanczos'}`, 'setsar=1'])
+      .outputOptions([...videoOptions, '-movflags', '+faststart', '-c:a', 'copy'])
+    return runCommand(cmd, outputPath)
+  })
 }
 
 export type ClipTransition = 'cut' | 'crossfade' | 'dip'

@@ -64,6 +64,23 @@ export interface VideoItem extends BaseItem {
   trim?: boolean        // whether trim is enabled
   trimStart?: number    // trim start time in seconds (fractional)
   trimEnd?: number      // trim end time in seconds (fractional)
+  timer?: VideoTimer    // a running timer drawn on the encoded video
+}
+
+/**
+ * A timer drawn on a video, showing the time in the original video. It's placed relative to the
+ * top-right corner of the crop (or of the full frame), in source video pixels, so it follows the
+ * crop as that moves and resizes.
+ */
+export interface VideoTimer {
+  /** From the crop's right edge to the right edge of the text */
+  right: number
+  /** From the crop's top edge to the top of the digits */
+  top: number
+  /** Font size, which sets the size of the timer */
+  fontSize: number
+  /** #rrggbb */
+  color: string
 }
 
 export type LLMModel =

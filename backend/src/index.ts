@@ -16,8 +16,10 @@ import workspacesRouter from './routes/workspaces.js'
 import videoToolsRouter from './routes/videoTools.js'
 import agentSessionsRouter from './routes/agentSessions.js'
 import { keepAlive } from './middleware/keepAlive.js'
-import { getStorageMode } from './services/storage.js'
+import { getStorageMode, clearUploadTempDir } from './services/storage.js'
 import { initializeStorage } from './services/diskStorage.js'
+import { TIMER_FONT_PATH } from './services/videoProcessing.js'
+import { detectVideoEncoder } from './services/videoEncoder.js'
 import { getS3ConfigStatus } from './services/s3.js'
 import { detectClis } from './services/cliDetection.js'
 
@@ -136,6 +138,12 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
 app.post('/api/auth/logout', (req, res) => {
   req.session = null
   res.json({ success: true })
+})
+
+// The font the video editor previews the timer in: the same file the server renders it with
+app.get('/api/fonts/timer.ttf', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=86400')
+  res.sendFile(TIMER_FONT_PATH)
 })
 
 // --- Auth middleware (protects all subsequent /api/ routes) ---
@@ -263,11 +271,16 @@ async function start() {
   if (storageMode === 'local') {
     await initializeStorage()
   }
+  clearUploadTempDir()
+  void detectVideoEncoder()
 
   function tryListen() {
     const server = app.listen(PORT, () => {
       console.log(`Server running on http://localhost:${PORT}`)
     })
+    // Node gives a request 5 minutes to arrive in full by default, which a multi-gigabyte upload
+    // can easily take longer than
+    server.requestTimeout = 0
 
     server.on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {

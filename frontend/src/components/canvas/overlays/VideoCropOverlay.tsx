@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { CropRect, VideoItem } from '../../../types'
+import { CropRect, VideoItem, VideoTimer } from '../../../types'
+import VideoTimerBox, { defaultTimer } from './VideoTimerBox'
 
 interface VideoCropOverlayProps {
   item: VideoItem
@@ -9,6 +10,8 @@ interface VideoCropOverlayProps {
   trim: boolean
   trimStart: number
   trimEnd: number
+  /** The timer overlay; null when it's off */
+  timer: VideoTimer | null
   stageScale: number
   stagePos: { x: number; y: number }
   onCropChange: (crop: CropRect) => void
@@ -17,6 +20,7 @@ interface VideoCropOverlayProps {
   onTrimChange: (trim: boolean) => void
   onTrimStartChange: (start: number) => void
   onTrimEndChange: (end: number) => void
+  onTimerChange: (timer: VideoTimer | null) => void
 }
 
 const SPEED_OPTIONS = [
@@ -83,6 +87,7 @@ export default function VideoCropOverlay({
   trim,
   trimStart,
   trimEnd,
+  timer,
   stageScale,
   stagePos,
   onCropChange,
@@ -91,8 +96,15 @@ export default function VideoCropOverlay({
   onTrimChange,
   onTrimStartChange,
   onTrimEndChange,
+  onTimerChange,
 }: VideoCropOverlayProps) {
   const dragStateRef = useRef<DragState | null>(null)
+
+  // The timer overlay: whether it's selected (showing its handles and colours), and its settings
+  // from before it was last switched off, to come back to
+  const [timerSelected, setTimerSelected] = useState(false)
+  const lastTimerRef = useRef<VideoTimer | null>(timer)
+  if (timer) lastTimerRef.current = timer
   const [lockAspectRatio, setLockAspectRatio] = useState(false)
   const aspectRatioRef = useRef(cropRect.width / cropRect.height)
   const [showAspectMenu, setShowAspectMenu] = useState(false)
@@ -803,6 +815,68 @@ export default function VideoCropOverlay({
           onMouseDown={(e) => startDrag(e, 'handle', pos)}
         />
       ))}
+
+      {/* Timer overlay, over the crop region */}
+      {timer && (
+        <VideoTimerBox
+          timer={timer}
+          cropRect={cropRect}
+          cropScreenRight={screenCx + screenCw}
+          cropScreenTop={screenCy}
+          scaleX={displayScaleX * stageScale}
+          scaleY={displayScaleY * stageScale}
+          videoDuration={duration}
+          videoRef={videoRef}
+          selected={timerSelected}
+          onSelect={setTimerSelected}
+          onChange={onTimerChange}
+        />
+      )}
+
+      {/* Toggles panel, beside the video's top-right corner */}
+      <div
+        style={{
+          position: 'absolute',
+          left: screenFullW + 8,
+          top: 0,
+          backgroundColor: 'rgba(0, 0, 0, 0.85)',
+          borderRadius: 6,
+          padding: '8px 10px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 6,
+          fontFamily: 'system-ui, sans-serif',
+          fontSize: 12,
+          color: 'white',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        <button
+          onClick={() => {
+            if (timer) {
+              setTimerSelected(false)
+              onTimerChange(null)
+            } else {
+              onTimerChange(lastTimerRef.current ?? defaultTimer(cropRect))
+              setTimerSelected(true)
+            }
+          }}
+          style={{
+            backgroundColor: timer ? '#4a9eff' : '#333',
+            color: 'white',
+            border: '1px solid #555',
+            borderRadius: 3,
+            padding: '2px 8px',
+            fontSize: 12,
+            cursor: 'pointer',
+          }}
+          title={timer
+            ? 'A timer showing the original video\'s time is drawn on the video'
+            : 'Draw a timer on the video, showing the original video\'s time'}
+        >
+          Timer
+        </button>
+      </div>
 
       {/* Control Panel */}
       <div
