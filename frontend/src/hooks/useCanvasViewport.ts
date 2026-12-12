@@ -10,7 +10,7 @@ export interface CanvasViewport {
   isMiddleMousePanning: boolean
   isAnyDragActive: boolean
   rightMouseDidDragRef: MutableRefObject<boolean>
-  setStagePos: (pos: { x: number; y: number }) => void
+  setStagePos: React.Dispatch<React.SetStateAction<{ x: number; y: number }>>
   setStageScale: (scale: number) => void
   setIsAnyDragActive: (v: boolean) => void
   setIsViewportTransforming: (v: boolean) => void

@@ -186,6 +186,7 @@ interface StoredCodingRobotItem extends StoredItemBase {
   showActivity?: boolean
   activityPanelWidth?: number
   activeRequestId?: string
+  dock?: { side: 'left' | 'right'; width: number; collapsed?: boolean } | null
 }
 
 interface StoredPdfItem extends StoredItemBase {
@@ -732,6 +733,7 @@ router.post('/:id', async (req, res) => {
           showActivity: item.showActivity || undefined,
           activityPanelWidth: item.activityPanelWidth || undefined,
           activeRequestId: item.activeRequestId || undefined,
+          dock: item.dock || undefined,
         })
       } else if (item.type === 'html') {
         const htmlFile = `${item.id}.html`
@@ -1293,6 +1295,7 @@ router.get('/:id', async (req, res) => {
             showActivity: item.showActivity,
             activityPanelWidth: item.activityPanelWidth,
             activeRequestId: item.activeRequestId,
+            dock: item.dock ?? null,
           }
         } else if (item.type === 'pdf') {
           const pdfUrl = getPublicUrl(`${sceneFolder}/${item.file}`)

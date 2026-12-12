@@ -3,7 +3,7 @@ import { Stage, Layer, Rect, Group, Text, Transformer } from 'react-konva'
 import Konva from 'konva'
 import { v4 as uuidv4 } from 'uuid'
 import { marked } from 'marked'
-import { CanvasItem, ImageItem, VideoItem, PromptItem, ImageGenPromptItem, HTMLGenPromptItem, PdfItem, TextFileItem, Model3DItem, SplatItem, CodingRobotItem } from '../types'
+import { CanvasItem, ImageItem, VideoItem, PromptItem, ImageGenPromptItem, HTMLGenPromptItem, PdfItem, TextFileItem, Model3DItem, SplatItem, CodingRobotItem, RobotDock } from '../types'
 import { CodingRobotSessionView } from '../hooks/useCodingRobotManager'
 import { pickRobotFolder } from '../utils/robotFolder'
 import { openServerFolder } from '../api/agentSessions'
@@ -54,6 +54,7 @@ import VideoOverlay from './canvas/overlays/VideoOverlay'
 import GifOverlay from './canvas/overlays/GifOverlay'
 import CodingRobotOverlay from './canvas/overlays/CodingRobotOverlay'
 import CodingRobotLabelEditingOverlay from './canvas/overlays/CodingRobotLabelEditingOverlay'
+import CodingRobotDock from './canvas/overlays/CodingRobotDock'
 import VideoCropOverlay from './canvas/overlays/VideoCropOverlay'
 import ImageCropOverlay from './canvas/overlays/ImageCropOverlay'
 import MultiCropOverlay from './canvas/overlays/MultiCropOverlay'
@@ -90,7 +91,12 @@ import {
   PROMPT_THEME, IMAGE_GEN_PROMPT_THEME, HTML_GEN_PROMPT_THEME, getPulseColor,
   LLM_MODEL_LABELS, IMAGE_GEN_MODEL_LABELS,
   TEXT_FILE_EXTENSION_PATTERN, getTextFileFormat,
+  CODING_ROBOT_HEADER_HEIGHT,
+  ROBOT_DOCK_EDGE_DISTANCE, ROBOT_DOCK_DEFAULT_FRACTION, ROBOT_DOCK_MIN_WIDTH, ROBOT_DOCK_MAX_FRACTION,
+  ROBOT_DOCK_HEADER_HEIGHT, ROBOT_DOCK_BORDER_WIDTH, ROBOT_DOCK_COLLAPSED_WIDTH,
 } from '../constants/canvas'
+import { STATUS_BAR_HEIGHT } from './StatusBar'
+import { snapToGrid } from '../utils/grid'
 import type { TransformEntry } from '../history'
 import { computeCropChanges } from '../utils/imageCrop'
 import { sortByReadingOrder } from '../utils/readingOrder'
@@ -515,8 +521,141 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
   const [codingRobotItemTransforms, setCodingRobotItemTransforms] = useState<Map<string, { x: number; y: number; width: number; height: number }>>(new Map())
 
   // Coding Robot folder popup (typing the path): which robot, and why it opened
-  const [robotFolderPrompt, setRobotFolderPrompt] = useState<{ itemId: string; notice: string | null; mode: 'edit' | 'locked' | 'message' } | null>(null)
+  const [robotFolderPrompt, setRobotFolderPrompt] = useState<{ itemId: string; notice: string | null; mode: 'edit' | 'message' } | null>(null)
   const closeRobotFolderPrompt = useCallback(() => setRobotFolderPrompt(null), [])
+
+  // --- Coding Robot docking: a robot dragged to a side of the canvas becomes a full-height panel
+  // there, and the canvas narrows. Its x/y stay put, to return to when undocked.
+  const wrapperRef = useRef<HTMLDivElement>(null)
+  // While a robot is dragged near a side: the side it would dock to
+  const [dockPreview, setDockPreview] = useState<{ itemId: string; side: RobotDock['side'] } | null>(null)
+  const dockPreviewRef = useRef(dockPreview)
+  dockPreviewRef.current = dockPreview
+  // Widths of docks being resized
+  const [dockLiveWidths, setDockLiveWidths] = useState<Record<string, number>>({})
+  const dockLiveWidthsRef = useRef(dockLiveWidths)
+  dockLiveWidthsRef.current = dockLiveWidths
+  const dockedRobots = items.filter((i): i is CodingRobotItem & { dock: RobotDock } => i.type === 'coding-robot' && !!i.dock)
+  const leftDockedRobot = dockedRobots.find((r) => r.dock.side === 'left')
+  const rightDockedRobot = dockedRobots.find((r) => r.dock.side === 'right')
+
+  const clampDockWidth = (width: number) => {
+    const total = wrapperRef.current?.clientWidth ?? window.innerWidth
+    return Math.round(Math.max(ROBOT_DOCK_MIN_WIDTH, Math.min(width, total * ROBOT_DOCK_MAX_FRACTION)))
+  }
+  const defaultDockWidth = () => clampDockWidth((wrapperRef.current?.clientWidth ?? window.innerWidth) * ROBOT_DOCK_DEFAULT_FRACTION)
+
+  // A robot being dragged: show where it would dock (one robot per side). Only one robot docks at a
+  // time, so not while several things are selected (they'd be dragged along).
+  const handleRobotDockDrag = (item: CodingRobotItem, pointer: { x: number; y: number }) => {
+    const side: RobotDock['side'] | null =
+      selectedIds.length > 1 ? null
+        : pointer.x < ROBOT_DOCK_EDGE_DISTANCE ? 'left'
+        : pointer.x > stageSize.width - ROBOT_DOCK_EDGE_DISTANCE ? 'right'
+          : null
+    const taken = side === 'left' ? leftDockedRobot : side === 'right' ? rightDockedRobot : undefined
+    const next = side && !taken ? { itemId: item.id, side } : null
+    setDockPreview((prev) => (prev?.itemId === next?.itemId && prev?.side === next?.side ? prev : next))
+  }
+
+  // A robot dropped: docks it if it was over a dock; true if it did
+  const handleRobotDockDrop = (item: CodingRobotItem): boolean => {
+    const preview = dockPreviewRef.current
+    setDockPreview(null)
+    if (!preview || preview.itemId !== item.id) return false
+    const width = defaultDockWidth()
+    onUpdateItem(item.id, { dock: { side: preview.side, width } })
+    // As the canvas narrows from the left, keep its contents where they are on screen
+    if (preview.side === 'left') setStagePos((p) => ({ ...p, x: p.x - width }))
+    onSelectItems(selectedIds.filter((id) => id !== item.id))
+    return true
+  }
+
+  // How wide a dock is on screen: collapsed, being resized, or as saved
+  const dockScreenWidth = (robot: CodingRobotItem & { dock: RobotDock }) =>
+    robot.dock.collapsed ? ROBOT_DOCK_COLLAPSED_WIDTH : dockLiveWidthsRef.current[robot.id] ?? robot.dock.width
+
+  const handleRobotDockToggleCollapse = (robot: CodingRobotItem & { dock: RobotDock }) => {
+    const before = dockScreenWidth(robot)
+    const dock = { ...robot.dock, collapsed: !robot.dock.collapsed }
+    const after = dock.collapsed ? ROBOT_DOCK_COLLAPSED_WIDTH : dock.width
+    onUpdateItem(robot.id, { dock })
+    // Keep the canvas contents where they are on screen
+    if (robot.dock.side === 'left') setStagePos((p) => ({ ...p, x: p.x - (after - before) }))
+  }
+
+  // Undocks a robot: back to where it was, or under the pointer when dragged out
+  const handleRobotUndock = (robot: CodingRobotItem & { dock: RobotDock }, at?: { clientX: number; clientY: number }) => {
+    const width = dockScreenWidth(robot)
+    const changes: Partial<CodingRobotItem> = { dock: null }
+    const rect = containerRef.current?.getBoundingClientRect()
+    if (at && rect) {
+      // The canvas point under the pointer; the stage shift below keeps that mapping as it widens
+      const canvasX = (at.clientX - rect.left - stagePos.x) / stageScale
+      const canvasY = (at.clientY - rect.top - stagePos.y) / stageScale
+      changes.x = snapToGrid(canvasX - robot.width / 2)
+      changes.y = snapToGrid(canvasY - CODING_ROBOT_HEADER_HEIGHT / 2)
+    }
+    onUpdateItem(robot.id, changes)
+    if (robot.dock.side === 'left') setStagePos((p) => ({ ...p, x: p.x + width }))
+    if (at) carryUndockedRobot(robot)
+  }
+
+  // Latest canvas mapping and dock handlers, for a carry that outlives the render it started in
+  const robotCarryRef = useRef({ stagePos, stageScale, handleRobotDockDrag, handleRobotDockDrop })
+  robotCarryRef.current = { stagePos, stageScale, handleRobotDockDrag, handleRobotDockDrop }
+
+  // A robot dragged out of its dock keeps following the mouse, like a canvas drag, until released
+  // (and can dock again, on either side)
+  const carryUndockedRobot = (robot: CodingRobotItem) => {
+    let last: { x: number; y: number } | null = null
+    const onMove = (e: MouseEvent) => {
+      const rect = containerRef.current?.getBoundingClientRect()
+      if (!rect) return
+      const { stagePos: pos, stageScale: scale, handleRobotDockDrag: dockDrag } = robotCarryRef.current
+      const pointer = { x: e.clientX - rect.left, y: e.clientY - rect.top }
+      // The pointer holds the middle of the header
+      const x = snapToGrid((pointer.x - pos.x) / scale - robot.width / 2)
+      const y = snapToGrid((pointer.y - pos.y) / scale - CODING_ROBOT_HEADER_HEIGHT / 2)
+      last = { x, y }
+      const node = stageRef.current?.findOne(`#${robot.id}`)
+      node?.position({ x, y })
+      node?.getLayer()?.batchDraw()
+      setCodingRobotItemTransforms((prev) => new Map(prev).set(robot.id, { x, y, width: robot.width, height: robot.height }))
+      dockDrag(robot, pointer)
+    }
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+      setCodingRobotItemTransforms((prev) => {
+        const next = new Map(prev)
+        next.delete(robot.id)
+        return next
+      })
+      if (!robotCarryRef.current.handleRobotDockDrop(robot) && last) onUpdateItem(robot.id, last)
+    }
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
+  }
+
+  const handleRobotDockResize = (robot: CodingRobotItem & { dock: RobotDock }, requested: number) => {
+    const width = clampDockWidth(requested)
+    const previous = dockLiveWidthsRef.current[robot.id] ?? robot.dock.width
+    if (width === previous) return
+    dockLiveWidthsRef.current = { ...dockLiveWidthsRef.current, [robot.id]: width }
+    setDockLiveWidths(dockLiveWidthsRef.current)
+    if (robot.dock.side === 'left') setStagePos((p) => ({ ...p, x: p.x - (width - previous) }))
+  }
+
+  const handleRobotDockResizeEnd = (robot: CodingRobotItem & { dock: RobotDock }) => {
+    const width = dockLiveWidthsRef.current[robot.id]
+    if (width === undefined) return
+    onUpdateItem(robot.id, { dock: { ...robot.dock, width } })
+    const rest = { ...dockLiveWidthsRef.current }
+    delete rest[robot.id]
+    dockLiveWidthsRef.current = rest
+    setDockLiveWidths(rest)
+  }
   const openRobotFolderPrompt = useCallback((itemId: string) => setRobotFolderPrompt({ itemId, notice: null, mode: 'edit' }), [])
 
   // Clicking the folder path: show it in the server's file manager
@@ -526,12 +665,10 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
     })
   }, [])
 
-  // The folder button: the server's folder dialog, or the popup if it can't show one
+  // The folder button (shown until the session starts, which sets the folder): the server's folder
+  // dialog, or the popup if it can't show one
   const handleRobotFolderClick = useCallback(async (item: CodingRobotItem) => {
-    if (item.agentSessionId) {
-      setRobotFolderPrompt({ itemId: item.id, notice: null, mode: 'locked' })
-      return
-    }
+    if (item.agentSessionId) return
     const current = item.rootDirectory ?? ''
     const result = await pickRobotFolder(current)
     if (result.status === 'picked') {
@@ -1377,8 +1514,65 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
   const editingImageGenPrompt = imageGenPromptEditing.getEditingItem() as ImageGenPromptItem | null
   const editingHtmlGenPrompt = htmlGenPromptEditing.getEditingItem() as HTMLGenPromptItem | null
 
+  // Selected text blocks in reading order, concatenated with newlines (a robot's message, if none is typed)
+  const robotSelectedText = sortByReadingOrder(items
+    .filter((item) => item.type === 'text' && selectedIds.includes(item.id)))
+    .map((item) => item.type === 'text' ? item.text : '')
+    .join('\n')
+
+  // Props a robot's panel takes on the canvas and docked alike
+  const robotOverlayProps = (item: CodingRobotItem) => ({
+    item,
+    stageScale,
+    stagePos,
+    isRunning: runningCodingRobotIds.has(item.id),
+    isAnyDragActive,
+    selectedTextContent: robotSelectedText,
+    contextSummaryLines: promptContextSummaries[item.id],
+    sessionView: codingRobotSessions.get(item.id),
+    onSendMessage: onSendCodingRobotMessage,
+    onStopMessage: onStopCodingRobotMessage,
+    onNewSession: onNewCodingRobotSession,
+    folderPrompt: robotFolderPrompt?.itemId === item.id ? robotFolderPrompt : null,
+    onOpenFolderPrompt: openRobotFolderPrompt,
+    onCloseFolderPrompt: closeRobotFolderPrompt,
+    onUpdateItem,
+    onSelectItems,
+    selectedIds,
+  })
+
+  const renderDock = (robot: CodingRobotItem & { dock: RobotDock }) => {
+    const width = robot.dock.collapsed ? ROBOT_DOCK_COLLAPSED_WIDTH : dockLiveWidths[robot.id] ?? robot.dock.width
+    // Down to the status bar, which is fixed over the bottom of the window
+    const height = stageSize.height - STATUS_BAR_HEIGHT
+    return (
+      <CodingRobotDock
+        item={robot}
+        width={width}
+        height={height}
+        sessionFolder={codingRobotSessions.get(robot.id)?.session?.cwd}
+        onResize={(w) => handleRobotDockResize(robot, w)}
+        onResizeEnd={() => handleRobotDockResizeEnd(robot)}
+        onUndock={() => handleRobotUndock(robot)}
+        onUndockAt={(clientX, clientY) => handleRobotUndock(robot, { clientX, clientY })}
+        onRename={(label) => onUpdateItem(robot.id, { label })}
+        onFolderClick={() => handleRobotFolderClick(robot)}
+        onOpenFolder={(folder) => handleRobotOpenFolder(robot, folder)}
+        onToggleCollapse={() => handleRobotDockToggleCollapse(robot)}
+      >
+        <CodingRobotOverlay
+          {...robotOverlayProps(robot)}
+          isSelected={false}
+          dockFrame={{ width: width - ROBOT_DOCK_BORDER_WIDTH, height: height - ROBOT_DOCK_HEADER_HEIGHT }}
+        />
+      </CodingRobotDock>
+    )
+  }
+
   return (
-    <div ref={containerRef} style={{ position: 'relative', flex: 1, overflow: 'hidden', backgroundColor: '#555555' }} onDragOver={handleDragOver} onDrop={handleDrop}>
+    <div ref={wrapperRef} style={{ display: 'flex', flex: 1, minWidth: 0, minHeight: 0, position: 'relative' }}>
+    {leftDockedRobot && renderDock(leftDockedRobot)}
+    <div ref={containerRef} style={{ position: 'relative', flex: 1, minWidth: 0, overflow: 'hidden', backgroundColor: '#555555' }} onDragOver={handleDragOver} onDrop={handleDrop}>
       <Stage
         ref={stageRef}
         width={stageSize.width}
@@ -1524,6 +1718,8 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
               />
             )
           } else if (item.type === 'coding-robot') {
+            // Docked robots are side panels, not on the canvas
+            if (item.dock) return null
             return (
               <CodingRobotItemRenderer
                 key={item.id}
@@ -1538,6 +1734,8 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
                 isEditingLabel={editingRobotLabelId === item.id}
                 onLabelDblClick={handleRobotLabelDblClick}
                 sessionFolder={codingRobotSessions.get(item.id)?.session?.cwd}
+                onDockDrag={handleRobotDockDrag}
+                onDockDrop={handleRobotDockDrop}
                 setCodingRobotItemTransforms={setCodingRobotItemTransforms}
               />
             )
@@ -2307,45 +2505,55 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
           )
         })}
 
-      {/* Coding Robot chat overlays */}
-      {(() => {
-        // Compute selected text blocks in reading order, concatenated with newlines
-        const selectedTextContent = sortByReadingOrder(items
-          .filter((item) => item.type === 'text' && selectedIds.includes(item.id)))
-          .map((item) => item.type === 'text' ? item.text : '')
-          .join('\n')
+      {/* Coding Robot chat overlays (docked ones are in their dock panels) */}
+      {items
+        .filter((item): item is CodingRobotItem => item.type === 'coding-robot' && !item.dock)
+        .map((item) => (
+          <CodingRobotOverlay
+            key={`coding-robot-${item.id}`}
+            {...robotOverlayProps(item)}
+            isSelected={selectedIds.includes(item.id)}
+            transform={codingRobotItemTransforms.get(item.id)}
+          />
+        ))}
 
-        return items
-          .filter((item) => item.type === 'coding-robot')
-          .map((item) => {
-            if (item.type !== 'coding-robot') return null
-            const transform = codingRobotItemTransforms.get(item.id)
-            return (
-              <CodingRobotOverlay
-                key={`coding-robot-${item.id}`}
-                item={item}
-                stageScale={stageScale}
-                stagePos={stagePos}
-                isRunning={runningCodingRobotIds.has(item.id)}
-                isSelected={selectedIds.includes(item.id)}
-                isAnyDragActive={isAnyDragActive}
-                transform={transform}
-                selectedTextContent={selectedTextContent}
-                contextSummaryLines={promptContextSummaries[item.id]}
-                sessionView={codingRobotSessions.get(item.id)}
-                onSendMessage={onSendCodingRobotMessage}
-                onStopMessage={onStopCodingRobotMessage}
-                onNewSession={onNewCodingRobotSession}
-                folderPrompt={robotFolderPrompt?.itemId === item.id ? robotFolderPrompt : null}
-                onOpenFolderPrompt={openRobotFolderPrompt}
-                onCloseFolderPrompt={closeRobotFolderPrompt}
-                onUpdateItem={onUpdateItem}
-                onSelectItems={onSelectItems}
-                selectedIds={selectedIds}
-              />
-            )
-          })
-      })()}
+      {/* Where a dragged robot would dock */}
+      {dockPreview && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 0,
+            bottom: STATUS_BAR_HEIGHT,
+            [dockPreview.side]: 0,
+            width: defaultDockWidth(),
+            background: 'rgba(64, 160, 255, 0.3)',
+            border: '3px solid #4da3ff',
+            boxSizing: 'border-box',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            pointerEvents: 'none',
+            zIndex: 1500,
+          }}
+        >
+          {/* A window with a panel on this side */}
+          <div
+            style={{
+              width: 72,
+              height: 54,
+              display: 'flex',
+              flexDirection: dockPreview.side === 'left' ? 'row' : 'row-reverse',
+              border: '3px solid #fff',
+              borderRadius: 6,
+              background: 'rgba(20, 40, 70, 0.55)',
+              boxShadow: '0 2px 10px rgba(0, 0, 0, 0.35)',
+              overflow: 'hidden',
+            }}
+          >
+            <div style={{ width: '40%', background: '#4da3ff' }} />
+          </div>
+        </div>
+      )}
 
       {/* GIF image overlays */}
       {items
@@ -2914,6 +3122,8 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
           {tooltip.text}
         </div>
       )}
+    </div>
+    {rightDockedRobot && renderDock(rightDockedRobot)}
     </div>
   )
 })

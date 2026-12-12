@@ -149,6 +149,17 @@ export interface CodingRobotItem extends BaseItem {
   showActivity?: boolean
   activityPanelWidth?: number  // canvas units (unscaled)
   activeRequestId?: string     // retired
+  /** Docked to a side of the canvas as a full-height panel (width in screen px); x/y keep where it
+   *  was, to return to on undock */
+  dock?: RobotDock | null
+}
+
+export interface RobotDock {
+  side: 'left' | 'right'
+  /** Expanded width */
+  width: number
+  /** Collapsed to a narrow bar */
+  collapsed?: boolean
 }
 
 export interface PdfItem extends BaseItem {

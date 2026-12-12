@@ -11,8 +11,8 @@ interface CodingRobotFolderPopupProps {
   anchor: { left: number; top: number; width: number }
   /** Shown above the field, e.g. why the folder dialog couldn't open */
   notice: string | null
-  /** edit: type the path; locked: the session has started, so it can't change; message: just the notice */
-  mode: 'edit' | 'locked' | 'message'
+  /** edit: type the path; message: just the notice */
+  mode: 'edit' | 'message'
   onApply: (folder: string) => void
   onClose: () => void
 }
@@ -84,16 +84,9 @@ export default function CodingRobotFolderPopup({ current, anchor, notice, mode, 
       <div style={{ fontWeight: 600 }}>Agent folder</div>
       {notice && <div style={{ color: '#ffb347', lineHeight: 1.4 }}>{notice}</div>}
       {mode !== 'edit' ? (
-        <>
-          {mode === 'locked' && (
-            <div style={{ opacity: 0.85, lineHeight: 1.4 }}>
-              The folder is set when the session starts. To change it, choose New Session from the ... menu first.
-            </div>
-          )}
-          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <button autoFocus onClick={onClose} style={buttonStyle(true)}>OK</button>
-          </div>
-        </>
+        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+          <button autoFocus onClick={onClose} style={buttonStyle(true)}>OK</button>
+        </div>
       ) : (
         <>
           <input

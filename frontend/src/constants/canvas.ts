@@ -18,6 +18,20 @@ export const CODING_ROBOT_ACTIVITY_PANEL_GAP = 8
 // The border keeps one width (selection and the running pulse only change its color), so the DOM
 // body overlay can be inset by half of it on the sides and bottom without covering it or leaving a gap
 export const CODING_ROBOT_BORDER_WIDTH = 2
+// Docking a robot to a side of the canvas: how close to the edge a drag must come, the panel's
+// default share of the window's width and its limits, and its size relative to an unzoomed robot
+export const ROBOT_DOCK_EDGE_DISTANCE = 80
+export const ROBOT_DOCK_DEFAULT_FRACTION = 0.2
+export const ROBOT_DOCK_MIN_WIDTH = 280
+export const ROBOT_DOCK_MAX_FRACTION = 0.6
+export const ROBOT_DOCK_SCALE = 1.2
+export const ROBOT_DOCK_HEADER_HEIGHT = CODING_ROBOT_HEADER_HEIGHT * ROBOT_DOCK_SCALE
+// The line between a docked robot and the canvas
+export const ROBOT_DOCK_BORDER_WIDTH = 4
+// A collapsed dock's width
+export const ROBOT_DOCK_COLLAPSED_WIDTH = 28
+// Dragging a docked robot's header this far (in any direction) undocks it
+export const ROBOT_UNDOCK_DISTANCE = 40
 
 // --- HTML item dimensions ---
 
