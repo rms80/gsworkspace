@@ -1,5 +1,5 @@
-import { useState, useEffect, useCallback } from 'react'
-import { CanvasItem, CropRect, VideoItem } from '../types'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { CanvasItem, CropRect, VideoItem, VideoTimer } from '../types'
 import { cropVideo } from '../api/videos'
 import { getContentUrl } from '../api/scenes'
 
@@ -18,7 +18,13 @@ export interface VideoCropMode {
   pendingTrim: boolean
   pendingTrimStart: number
   pendingTrimEnd: number
+  /** The timer overlay being edited; null when it's off */
+  pendingTimer: VideoTimer | null
   processingVideoId: string | null
+  /** Percent of the processing done, once the server reports it */
+  processingProgress: number | null
+  /** Stops the edit being processed (on the server too) and goes back to editing it */
+  cancelProcessing: () => void
   startCrop: (id: string, initialRect: CropRect, initialSpeed: number, initialRemoveAudio: boolean, initialTrim: boolean, initialTrimStart: number, initialTrimEnd: number) => void
   setPendingCropRect: (rect: CropRect | null) => void
   setPendingSpeed: (speed: number) => void
@@ -26,10 +32,13 @@ export interface VideoCropMode {
   setPendingTrim: (trim: boolean) => void
   setPendingTrimStart: (start: number) => void
   setPendingTrimEnd: (end: number) => void
+  setPendingTimer: (timer: VideoTimer | null) => void
   applyCrop: () => void
   cancelCrop: () => void
   applyOrCancelCrop: () => void
 }
+
+const timersEqual = (a: VideoTimer | null, b: VideoTimer | null) => JSON.stringify(a) === JSON.stringify(b)
 
 function cropRectsEqual(a: CropRect | null, b: CropRect | null): boolean {
   if (!a || !b) return a === b
@@ -77,7 +86,27 @@ export function useVideoCropMode({
   const [initialTrimStart, setInitialTrimStart] = useState<number>(0)
   const [pendingTrimEnd, setPendingTrimEnd] = useState<number>(0)
   const [initialTrimEnd, setInitialTrimEnd] = useState<number>(0)
+  const [pendingTimer, setPendingTimer] = useState<VideoTimer | null>(null)
+  const [initialTimer, setInitialTimer] = useState<VideoTimer | null>(null)
   const [processingVideoId, setProcessingVideoId] = useState<string | null>(null)
+  const [processingProgress, setProcessingProgress] = useState<number | null>(null)
+  // The edit being processed: what to stop, and what to put back, if it's cancelled
+  const processingRef = useRef<{
+    itemId: string
+    request: AbortController
+    /** The item's settings from before the edit was applied */
+    itemBefore: Partial<VideoItem>
+    /** The editor's state when the edit was applied */
+    editor: {
+      cropRect: CropRect; initialCropRect: CropRect | null
+      speed: number; initialSpeed: number
+      removeAudio: boolean; initialRemoveAudio: boolean
+      trim: boolean; initialTrim: boolean
+      trimStart: number; initialTrimStart: number
+      trimEnd: number; initialTrimEnd: number
+      timer: VideoTimer | null; initialTimer: VideoTimer | null
+    }
+  } | null>(null)
 
   const startCrop = useCallback((id: string, initialRect: CropRect, speed: number, removeAudio: boolean, trim: boolean, trimStart: number, trimEnd: number) => {
     setCroppingVideoId(id)
@@ -93,7 +122,11 @@ export function useVideoCropMode({
     setInitialTrimStart(trimStart)
     setPendingTrimEnd(trimEnd)
     setInitialTrimEnd(trimEnd)
-  }, [])
+    const item = items.find((i) => i.id === id)
+    const timer = item?.type === 'video' ? item.timer ?? null : null
+    setPendingTimer(timer)
+    setInitialTimer(timer)
+  }, [items])
 
   const applyCrop = useCallback(() => {
     if (!croppingVideoId || !pendingCropRect) {
@@ -143,8 +176,25 @@ export function useVideoCropMode({
     const trimChanged = pendingTrim !== initialTrim
     const trimStartChanged = pendingTrimStart !== initialTrimStart
     const trimEndChanged = pendingTrimEnd !== initialTrimEnd
+    const timerChanged = !timersEqual(pendingTimer, initialTimer)
+    const timer = pendingTimer ?? undefined
 
-    // Update item with crop rect, speed, removeAudio, and trim immediately (for UI display)
+    const itemBefore: Partial<VideoItem> = {
+      x: videoItem.x, y: videoItem.y, width: videoItem.width, height: videoItem.height,
+      cropRect: videoItem.cropRect, speedFactor: videoItem.speedFactor, removeAudio: videoItem.removeAudio,
+      trim: videoItem.trim, trimStart: videoItem.trimStart, trimEnd: videoItem.trimEnd, timer: videoItem.timer,
+    }
+    const editor = {
+      cropRect, initialCropRect,
+      speed: pendingSpeed, initialSpeed,
+      removeAudio: pendingRemoveAudio, initialRemoveAudio,
+      trim: pendingTrim, initialTrim,
+      trimStart: pendingTrimStart, initialTrimStart,
+      trimEnd: pendingTrimEnd, initialTrimEnd,
+      timer: pendingTimer, initialTimer,
+    }
+
+    // Update item with crop rect, speed, removeAudio, trim and timer immediately (for UI display)
     onUpdateItem(itemId, {
       x: newX,
       y: newY,
@@ -156,6 +206,7 @@ export function useVideoCropMode({
       trim: pendingTrim || undefined,
       trimStart: pendingTrim ? pendingTrimStart : undefined,
       trimEnd: pendingTrim ? pendingTrimEnd : undefined,
+      timer,
     })
 
     setCroppingVideoId(null)
@@ -171,6 +222,8 @@ export function useVideoCropMode({
     setInitialTrimStart(0)
     setPendingTrimEnd(0)
     setInitialTrimEnd(0)
+    setPendingTimer(null)
+    setInitialTimer(null)
 
     // Skip server-side processing in offline mode
     if (isOffline) {
@@ -178,12 +231,22 @@ export function useVideoCropMode({
     }
 
     // Only call server if something changed
-    if (!cropRectChanged && !speedChanged && !removeAudioChanged && !trimChanged && !trimStartChanged && !trimEndChanged) {
+    if (!cropRectChanged && !speedChanged && !removeAudioChanged && !trimChanged && !trimStartChanged && !trimEndChanged && !timerChanged) {
       return
     }
 
     // Show processing spinner and call server
     setProcessingVideoId(itemId)
+    setProcessingProgress(null)
+    const request = new AbortController()
+    processingRef.current = { itemId, request, itemBefore, editor }
+    const onProgress = (fraction: number) => {
+      if (!request.signal.aborted) setProcessingProgress(Math.floor(fraction * 100))
+    }
+    const finished = () => {
+      if (processingRef.current?.request === request) processingRef.current = null
+      setProcessingVideoId(null)
+    }
 
     // Send ALL current settings to server, not just what changed
     // The server processes the video from scratch each time, so it needs complete state
@@ -199,20 +262,53 @@ export function useVideoCropMode({
     const trimToSend = pendingTrim ? { start: pendingTrimStart, end: pendingTrimEnd } : undefined
     const extensionToSend = getVideoExtension(videoItem.src)
 
-    cropVideo(sceneId, itemId, cropRectToSend, speedToSend, removeAudioToSend, trimToSend, extensionToSend)
+    cropVideo(sceneId, itemId, cropRectToSend, speedToSend, removeAudioToSend, trimToSend, extensionToSend, timer, onProgress, request.signal)
       .then(async (result) => {
+        if (request.signal.aborted) return
         // Get the URL for the processed video using the content-url endpoint
         const cropUrl = await getContentUrl(sceneId, itemId, 'video', 'mp4', true)
         // Add cache-busting timestamp to force browser to fetch fresh video
         const cacheBustedUrl = `${cropUrl}${cropUrl.includes('?') ? '&' : '?'}t=${Date.now()}`
+        if (request.signal.aborted) return
         onUpdateItem(itemId, { cropSrc: cacheBustedUrl, cropSrcFileSize: result.fileSize })
-        setProcessingVideoId(null)
+        finished()
       })
       .catch((err) => {
+        // Cancelled: cancelProcessing has already put things back
+        if (request.signal.aborted) return
         console.error('Failed to create server-side video processing:', err)
-        setProcessingVideoId(null)
+        finished()
       })
-  }, [croppingVideoId, pendingCropRect, initialCropRect, pendingSpeed, initialSpeed, pendingRemoveAudio, initialRemoveAudio, pendingTrim, initialTrim, pendingTrimStart, initialTrimStart, pendingTrimEnd, initialTrimEnd, items, sceneId, isOffline, onUpdateItem])
+  }, [croppingVideoId, pendingCropRect, initialCropRect, pendingSpeed, initialSpeed, pendingRemoveAudio, initialRemoveAudio, pendingTrim, initialTrim, pendingTrimStart, initialTrimStart, pendingTrimEnd, initialTrimEnd, pendingTimer, initialTimer, items, sceneId, isOffline, onUpdateItem])
+
+  const cancelProcessing = useCallback(() => {
+    const processing = processingRef.current
+    if (!processing) return
+    processingRef.current = null
+    // Ends the request, which has the server stop the render and discard what it had written
+    processing.request.abort()
+    setProcessingVideoId(null)
+    setProcessingProgress(null)
+
+    // Back to how the item was, and into the editor as it was left
+    onUpdateItem(processing.itemId, processing.itemBefore)
+    const { editor } = processing
+    setCroppingVideoId(processing.itemId)
+    setPendingCropRect(editor.cropRect)
+    setInitialCropRect(editor.initialCropRect)
+    setPendingSpeed(editor.speed)
+    setInitialSpeed(editor.initialSpeed)
+    setPendingRemoveAudio(editor.removeAudio)
+    setInitialRemoveAudio(editor.initialRemoveAudio)
+    setPendingTrim(editor.trim)
+    setInitialTrim(editor.initialTrim)
+    setPendingTrimStart(editor.trimStart)
+    setInitialTrimStart(editor.initialTrimStart)
+    setPendingTrimEnd(editor.trimEnd)
+    setInitialTrimEnd(editor.initialTrimEnd)
+    setPendingTimer(editor.timer)
+    setInitialTimer(editor.initialTimer)
+  }, [onUpdateItem])
 
   const cancelCrop = useCallback(() => {
     setCroppingVideoId(null)
@@ -228,6 +324,8 @@ export function useVideoCropMode({
     setInitialTrimStart(0)
     setPendingTrimEnd(0)
     setInitialTrimEnd(0)
+    setPendingTimer(null)
+    setInitialTimer(null)
   }, [])
 
   // Apply crop if modified (crop, speed, removeAudio, or trim changed), otherwise cancel
@@ -236,12 +334,13 @@ export function useVideoCropMode({
     const speedChanged = pendingSpeed !== initialSpeed
     const removeAudioChanged = pendingRemoveAudio !== initialRemoveAudio
     const trimChanged = pendingTrim !== initialTrim || pendingTrimStart !== initialTrimStart || pendingTrimEnd !== initialTrimEnd
-    if (!cropChanged && !speedChanged && !removeAudioChanged && !trimChanged) {
+    const timerChanged = !timersEqual(pendingTimer, initialTimer)
+    if (!cropChanged && !speedChanged && !removeAudioChanged && !trimChanged && !timerChanged) {
       cancelCrop()
     } else {
       applyCrop()
     }
-  }, [pendingCropRect, initialCropRect, pendingSpeed, initialSpeed, pendingRemoveAudio, initialRemoveAudio, pendingTrim, initialTrim, pendingTrimStart, initialTrimStart, pendingTrimEnd, initialTrimEnd, cancelCrop, applyCrop])
+  }, [pendingCropRect, initialCropRect, pendingSpeed, initialSpeed, pendingRemoveAudio, initialRemoveAudio, pendingTrim, initialTrim, pendingTrimStart, initialTrimStart, pendingTrimEnd, initialTrimEnd, pendingTimer, initialTimer, cancelCrop, applyCrop])
 
   // Keyboard handler for crop mode (Enter to apply, Escape to cancel)
   useEffect(() => {
@@ -268,7 +367,10 @@ export function useVideoCropMode({
     pendingTrim,
     pendingTrimStart,
     pendingTrimEnd,
+    pendingTimer,
     processingVideoId,
+    processingProgress,
+    cancelProcessing,
     startCrop,
     setPendingCropRect,
     setPendingSpeed,
@@ -276,6 +378,7 @@ export function useVideoCropMode({
     setPendingTrim,
     setPendingTrimStart,
     setPendingTrimEnd,
+    setPendingTimer,
     applyCrop,
     cancelCrop,
     applyOrCancelCrop,

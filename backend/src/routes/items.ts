@@ -1,6 +1,8 @@
 import { Router } from 'express'
-import { save, loadAsBuffer, getPublicUrl, list, del } from '../services/storage.js'
-import { applyVideoEdits, probeVideo } from '../services/videoProcessing.js'
+import { save, saveFile, openAsFile, loadAsBuffer, getPublicUrl, list, del, getUploadTempDir, tempFilePath, LocalFile } from '../services/storage.js'
+import { applyVideoEdits, probeVideo, parseTimer, reportProgress, ProgressCallback } from '../services/videoProcessing.js'
+import { progressReporter } from '../middleware/keepAlive.js'
+import { encodeH264 } from '../services/videoEncoder.js'
 import { v4 as uuidv4, validate as uuidValidate } from 'uuid'
 import sharp from 'sharp'
 import ffmpeg from 'fluent-ffmpeg'
@@ -27,17 +29,22 @@ const TEXT_FILE_MIME_TYPES: Record<string, string> = {
   md: 'text/markdown', sh: 'text/x-shellscript', log: 'text/plain', ini: 'text/plain',
 }
 
-// Browser-native video formats that don't need transcoding
-const BROWSER_NATIVE_EXTENSIONS = new Set(['mp4', 'webm', 'ogg', 'ogv'])
+// Uploaded videos are stored as MP4: every other format is transcoded, and so is an MP4 larger
+// than this (to bring big camera/screen recordings down to a size that's practical to play and edit)
+const MP4_TRANSCODE_THRESHOLD_BYTES = 50 * 1024 * 1024
 
 /**
  * Transcode a video file to MP4 (H.264/AAC) with faststart for streaming.
  */
-function transcodeToMp4(inputPath: string, outputPath: string): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    ffmpeg(inputPath)
+async function transcodeToMp4(inputPath: string, outputPath: string, onProgress?: ProgressCallback): Promise<void> {
+  // Progress is measured against the video's length; without one there's just none to report
+  const duration = onProgress ? await probeVideo(inputPath).then((probe) => probe.duration, () => 0) : 0
+  return encodeH264('standard', (videoOptions) => new Promise<void>((resolve, reject) => {
+    const cmd = ffmpeg(inputPath)
+    reportProgress(cmd, duration, onProgress)
+    cmd
       .outputOptions([
-        '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+        ...videoOptions,
         '-c:a', 'aac', '-b:a', '128k',
         '-movflags', '+faststart',
       ])
@@ -45,21 +52,55 @@ function transcodeToMp4(inputPath: string, outputPath: string): Promise<void> {
       .on('end', () => resolve())
       .on('error', (err) => reject(err))
       .run()
-  })
+  }))
 }
 
-// Configure multer for multipart file uploads (500MB limit)
+// Multipart uploads are written straight to a temp file as they arrive, never held in memory, so
+// there is no size limit: a file is then moved (or streamed) into storage with saveFile
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 500 * 1024 * 1024 }
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      try {
+        cb(null, getUploadTempDir())
+      } catch (error) {
+        cb(error as Error, '')
+      }
+    },
+    filename: (_req, _file, cb) => cb(null, `upload-${uuidv4()}`),
+  }),
 })
+
+/** Deletes temp files that weren't moved into storage (saveFile takes the ones it saves) */
+function removeTempFiles(...paths: Array<string | undefined>) {
+  for (const p of paths) {
+    if (!p) continue
+    // Retried: on Windows a file can stay locked for a moment after the ffmpeg writing it is killed
+    try { fs.rmSync(p, { force: true, maxRetries: 10, retryDelay: 100 }) } catch { /* ignore */ }
+  }
+}
+
+/** The lower-case extension of a filename, or the fallback if it has none */
+function extensionOf(filename: unknown, fallback: string): string {
+  let ext = fallback
+  if (typeof filename === 'string') {
+    const dotIndex = filename.lastIndexOf('.')
+    if (dotIndex >= 0) ext = filename.slice(dotIndex + 1).toLowerCase()
+  }
+  // Sanitize extension: strip any path separators
+  return ext.replace(/[/\\]/g, '')
+}
+
+// Multipart form fields arrive as strings
+const isTrue = (value: unknown) => value === true || value === 'true'
 
 const router = Router({ mergeParams: true })
 
-// Upload image
-router.post('/upload-image', async (req, res) => {
+// Upload image: multipart/form-data with the image as `file` (any size), or JSON with it as a
+// data URL in `imageData`
+router.post('/upload-image', upload.single('file'), async (req, res) => {
   try {
-    const { imageData, sceneId, itemId, filename, isCrop } = req.body
+    const { imageData, sceneId, itemId, filename } = req.body
+    const isCrop = isTrue(req.body.isCrop)
     if (!sceneId || !itemId) {
       return res.status(400).json({ error: 'sceneId and itemId are required' })
     }
@@ -68,13 +109,7 @@ router.post('/upload-image', async (req, res) => {
     }
 
     // Determine file extension from filename or default to png
-    let ext = 'png'
-    if (filename) {
-      const dotIndex = filename.lastIndexOf('.')
-      if (dotIndex >= 0) ext = filename.slice(dotIndex + 1).toLowerCase()
-    }
-    // Sanitize extension: strip any path separators
-    ext = ext.replace(/[/\\]/g, '')
+    const ext = extensionOf(filename || req.file?.originalname, 'png')
 
     // Save directly to scene folder with itemId
     const sceneFolder = `${(req.params as Record<string, string>).workspace}/${sceneId}`
@@ -84,10 +119,17 @@ router.post('/upload-image', async (req, res) => {
       ? `${sceneFolder}/${itemId}.crop.${ext}`
       : `${sceneFolder}/${itemId}.${ext}`
 
-    // Strip the `data:...;base64,` prefix leniently — some clients may not
-    // know the exact MIME type (e.g. blobs extracted from a zip).
-    const base64Data = imageData.replace(/^data:[^,]*;base64,/, '')
-    await save(key, Buffer.from(base64Data, 'base64'), `image/${ext}`)
+    if (req.file) {
+      await saveFile(key, req.file.path, `image/${ext}`)
+    } else {
+      if (typeof imageData !== 'string') {
+        return res.status(400).json({ error: 'No image provided' })
+      }
+      // Strip the `data:...;base64,` prefix leniently — some clients may not
+      // know the exact MIME type (e.g. blobs extracted from a zip).
+      const base64Data = imageData.replace(/^data:[^,]*;base64,/, '')
+      await save(key, Buffer.from(base64Data, 'base64'), `image/${ext}`)
+    }
 
     // Return the appropriate URL based on storage mode
     const url = getPublicUrl(key)
@@ -96,13 +138,16 @@ router.post('/upload-image', async (req, res) => {
   } catch (error) {
     console.error('Error uploading image:', error)
     res.status(500).json({ error: 'Failed to upload image' })
+  } finally {
+    removeTempFiles(req.file?.path)
   }
 })
 
-// Upload PDF
-router.post('/upload-pdf', async (req, res) => {
+// Upload PDF: multipart/form-data with the PDF as `file` (any size), or JSON with it as a data URL
+// in `pdfData`
+router.post('/upload-pdf', upload.single('file'), async (req, res) => {
   try {
-    const { pdfData, sceneId, itemId, filename } = req.body
+    const { pdfData, sceneId, itemId } = req.body
     if (!sceneId || !itemId) {
       return res.status(400).json({ error: 'sceneId and itemId are required' })
     }
@@ -113,21 +158,31 @@ router.post('/upload-pdf', async (req, res) => {
     const sceneFolder = `${(req.params as Record<string, string>).workspace}/${sceneId}`
     const key = `${sceneFolder}/${itemId}.pdf`
 
-    const base64Data = pdfData.replace(/^data:[^,]*;base64,/, '')
-    await save(key, Buffer.from(base64Data, 'base64'), 'application/pdf')
+    if (req.file) {
+      await saveFile(key, req.file.path, 'application/pdf')
+    } else {
+      if (typeof pdfData !== 'string') {
+        return res.status(400).json({ error: 'No PDF provided' })
+      }
+      const base64Data = pdfData.replace(/^data:[^,]*;base64,/, '')
+      await save(key, Buffer.from(base64Data, 'base64'), 'application/pdf')
+    }
 
     const url = getPublicUrl(key)
     res.json({ success: true, url })
   } catch (error) {
     console.error('Error uploading PDF:', error)
     res.status(500).json({ error: 'Failed to upload PDF' })
+  } finally {
+    removeTempFiles(req.file?.path)
   }
 })
 
-// Upload text file (.txt, .csv, .js, .json, .py, .md, etc.)
-router.post('/upload-textfile', async (req, res) => {
+// Upload text file (.txt, .csv, .js, .json, .py, .md, etc.): multipart/form-data with it as `file`
+// (any size), or JSON with it as a data URL in `textData`
+router.post('/upload-textfile', upload.single('file'), async (req, res) => {
   try {
-    const { textData, sceneId, itemId, filename, fileFormat } = req.body
+    const { textData, sceneId, itemId, fileFormat } = req.body
     if (!sceneId || !itemId) {
       return res.status(400).json({ error: 'sceneId and itemId are required' })
     }
@@ -135,24 +190,34 @@ router.post('/upload-textfile', async (req, res) => {
       return res.status(400).json({ error: 'Invalid scene ID or item ID format' })
     }
 
-    const ext = fileFormat || 'txt'
+    const ext = extensionOf(`.${fileFormat || 'txt'}`, 'txt')
     const sceneFolder = `${(req.params as Record<string, string>).workspace}/${sceneId}`
     const key = `${sceneFolder}/${itemId}.${ext}`
 
-    const base64Data = textData.replace(/^data:[^,]*;base64,/, '')
     const contentType = TEXT_FILE_MIME_TYPES[ext] || 'text/plain'
-    await save(key, Buffer.from(base64Data, 'base64'), contentType)
+    if (req.file) {
+      await saveFile(key, req.file.path, contentType)
+    } else {
+      if (typeof textData !== 'string') {
+        return res.status(400).json({ error: 'No text file provided' })
+      }
+      const base64Data = textData.replace(/^data:[^,]*;base64,/, '')
+      await save(key, Buffer.from(base64Data, 'base64'), contentType)
+    }
 
     const url = getPublicUrl(key)
     res.json({ success: true, url })
   } catch (error) {
     console.error('Error uploading text file:', error)
     res.status(500).json({ error: 'Failed to upload text file' })
+  } finally {
+    removeTempFiles(req.file?.path)
   }
 })
 
-// Upload PDF thumbnail
-router.post('/upload-pdf-thumbnail', async (req, res) => {
+// Upload PDF thumbnail: multipart/form-data with the PNG as `file`, or JSON with it as a data URL
+// in `imageData`
+router.post('/upload-pdf-thumbnail', upload.single('file'), async (req, res) => {
   try {
     const { imageData, sceneId, itemId } = req.body
     if (!sceneId || !itemId) {
@@ -165,32 +230,35 @@ router.post('/upload-pdf-thumbnail', async (req, res) => {
     const sceneFolder = `${(req.params as Record<string, string>).workspace}/${sceneId}`
     const key = `${sceneFolder}/${itemId}.thumb.png`
 
-    const base64Data = imageData.replace(/^data:[^,]*;base64,/, '')
-    await save(key, Buffer.from(base64Data, 'base64'), 'image/png')
+    if (req.file) {
+      await saveFile(key, req.file.path, 'image/png')
+    } else {
+      if (typeof imageData !== 'string') {
+        return res.status(400).json({ error: 'No thumbnail provided' })
+      }
+      const base64Data = imageData.replace(/^data:[^,]*;base64,/, '')
+      await save(key, Buffer.from(base64Data, 'base64'), 'image/png')
+    }
 
     const url = getPublicUrl(key)
     res.json({ success: true, url })
   } catch (error) {
     console.error('Error uploading PDF thumbnail:', error)
     res.status(500).json({ error: 'Failed to upload PDF thumbnail' })
+  } finally {
+    removeTempFiles(req.file?.path)
   }
 })
 
-// Upload video (multipart/form-data) — transcodes non-browser-native formats to MP4
+// Upload video (multipart/form-data, any size) — transcodes everything but small MP4s to MP4.
+// The upload is on disk throughout: it's transcoded file to file and moved into storage.
 router.post('/upload-video', upload.single('video'), async (req, res) => {
-  const tempDir = os.tmpdir()
-  const tempId = uuidv4()
-  const inputPath = path.join(tempDir, `upload-input-${tempId}`)
-  const outputPath = path.join(tempDir, `upload-output-${tempId}.mp4`)
-
-  const cleanup = () => {
-    try { if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath) } catch { /* ignore */ }
-    try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath) } catch { /* ignore */ }
-  }
+  const file = req.file
+  // Where a transcode is written, beside the upload
+  const outputPath = file ? `${file.path}-transcoded.mp4` : undefined
 
   try {
-    const file = req.file
-    if (!file) {
+    if (!file || !outputPath) {
       return res.status(400).json({ error: 'No video file provided' })
     }
 
@@ -203,59 +271,55 @@ router.post('/upload-video', upload.single('video'), async (req, res) => {
     if (!uuidValidate(sceneId) || !uuidValidate(itemId)) {
       return res.status(400).json({ error: 'Invalid scene ID or item ID format' })
     }
-    // Multipart form fields arrive as strings
-    const isCrop = req.body.isCrop === 'true' || req.body.isCrop === true
+    const isCrop = isTrue(req.body.isCrop)
 
     const sceneFolder = `${(req.params as Record<string, string>).workspace}/${sceneId}`
     const filename = file.originalname
-
-    // Determine file extension from filename
-    let ext = 'mp4'
-    if (filename) {
-      const dotIndex = filename.lastIndexOf('.')
-      if (dotIndex >= 0) ext = filename.slice(dotIndex + 1).toLowerCase()
-    }
-    // Sanitize extension: strip any path separators
-    ext = ext.replace(/[/\\]/g, '')
+    const ext = extensionOf(filename, 'mp4')
 
     // crop-video always outputs .crop.mp4, so the crop slot is always mp4 and
     // never needs transcoding on upload.
-    const needsTranscode = !isCrop && !BROWSER_NATIVE_EXTENSIONS.has(ext)
+    const needsTranscode = !isCrop && (ext !== 'mp4' || file.size > MP4_TRANSCODE_THRESHOLD_BYTES)
 
     if (needsTranscode) {
-      // Write buffer to temp file, transcode to MP4, then save
-      console.log(`Transcoding video (${ext} -> mp4): ${filename}, size: ${file.buffer.length} bytes`)
-      fs.writeFileSync(inputPath, file.buffer)
-      await transcodeToMp4(inputPath, outputPath)
+      console.log(`Transcoding video (${ext} -> mp4): ${filename}, size: ${file.size} bytes`)
+      await transcodeToMp4(file.path, outputPath, progressReporter(res))
+      const transcodedSize = fs.statSync(outputPath).size
 
-      const transcodedBuffer = fs.readFileSync(outputPath)
+      // An MP4 is only re-encoded to make it smaller: if that didn't work (it was already well
+      // compressed), keep the original
+      const keepOriginal = ext === 'mp4' && transcodedSize >= file.size
+      const fileSize = keepOriginal ? file.size : transcodedSize
+
       // Save directly to scene folder with itemId
       const key = `${sceneFolder}/${itemId}.mp4`
-      await save(key, transcodedBuffer, 'video/mp4')
-      console.log(`Video transcoded and uploaded: ${key}`)
+      await saveFile(key, keepOriginal ? file.path : outputPath, 'video/mp4')
+      console.log(keepOriginal
+        ? `Video uploaded as-is (transcoding didn't shrink it: ${transcodedSize} bytes): ${key}, size: ${fileSize} bytes`
+        : `Video transcoded and uploaded: ${key}, size: ${fileSize} bytes`)
 
       const url = getPublicUrl(key)
-      cleanup()
-      res.json({ success: true, url, transcoded: true })
+      res.json({ success: true, url, transcoded: !keepOriginal, fileSize })
     } else {
-      // Browser-native format (or pre-rendered crop) — save as-is
+      // A small MP4 (or pre-rendered crop) — save as-is
       const contentType = file.mimetype
       const cropExt = isCrop ? 'mp4' : ext
       const key = isCrop
         ? `${sceneFolder}/${itemId}.crop.${cropExt}`
         : `${sceneFolder}/${itemId}.${ext}`
 
-      console.log(`Uploading video: ${key}, size: ${file.buffer.length} bytes`)
-      await save(key, file.buffer, contentType || 'video/mp4')
+      console.log(`Uploading video: ${key}, size: ${file.size} bytes`)
+      await saveFile(key, file.path, contentType || 'video/mp4')
       console.log(`Video uploaded successfully: ${key}`)
 
       const url = getPublicUrl(key)
-      res.json({ success: true, url })
+      res.json({ success: true, url, fileSize: file.size })
     }
   } catch (error) {
-    cleanup()
     console.error('Error uploading video:', error)
     res.status(500).json({ error: 'Failed to upload video' })
+  } finally {
+    removeTempFiles(file?.path, outputPath)
   }
 })
 
@@ -268,7 +332,7 @@ const MODEL3D_MIME_TYPES: Record<string, string> = {
   fbx: 'application/octet-stream',
 }
 
-// Upload 3D model (multipart/form-data) — stored as-is, no transcoding
+// Upload 3D model (multipart/form-data, any size) — stored as-is, no transcoding
 router.post('/upload-model3d', upload.single('model'), async (req, res) => {
   try {
     const file = req.file
@@ -288,19 +352,13 @@ router.post('/upload-model3d', upload.single('model'), async (req, res) => {
     const sceneFolder = `${(req.params as Record<string, string>).workspace}/${sceneId}`
     const filename = file.originalname
 
-    // Determine file extension from filename
-    let ext = 'glb'
-    if (filename) {
-      const dotIndex = filename.lastIndexOf('.')
-      if (dotIndex >= 0) ext = filename.slice(dotIndex + 1).toLowerCase()
-    }
-    ext = ext.replace(/[/\\]/g, '')
+    const ext = extensionOf(filename, 'glb')
 
     const key = `${sceneFolder}/${itemId}.${ext}`
     const contentType = MODEL3D_MIME_TYPES[ext] || 'application/octet-stream'
 
-    console.log(`Uploading 3D model: ${key}, size: ${file.buffer.length} bytes`)
-    await save(key, file.buffer, contentType)
+    console.log(`Uploading 3D model: ${key}, size: ${file.size} bytes`)
+    await saveFile(key, file.path, contentType)
     console.log(`3D model uploaded successfully: ${key}`)
 
     const url = getPublicUrl(key)
@@ -308,6 +366,8 @@ router.post('/upload-model3d', upload.single('model'), async (req, res) => {
   } catch (error) {
     console.error('Error uploading 3D model:', error)
     res.status(500).json({ error: 'Failed to upload 3D model' })
+  } finally {
+    removeTempFiles(req.file?.path)
   }
 })
 
@@ -318,7 +378,7 @@ const SPLAT_MIME_TYPES: Record<string, string> = {
   ply: 'application/octet-stream',
 }
 
-// Upload Gaussian splat (multipart/form-data) — stored as-is
+// Upload Gaussian splat (multipart/form-data, any size) — stored as-is
 router.post('/upload-splat', upload.single('splat'), async (req, res) => {
   try {
     const file = req.file
@@ -338,18 +398,13 @@ router.post('/upload-splat', upload.single('splat'), async (req, res) => {
     const sceneFolder = `${(req.params as Record<string, string>).workspace}/${sceneId}`
     const filename = file.originalname
 
-    let ext = 'splat'
-    if (filename) {
-      const dotIndex = filename.lastIndexOf('.')
-      if (dotIndex >= 0) ext = filename.slice(dotIndex + 1).toLowerCase()
-    }
-    ext = ext.replace(/[/\\]/g, '')
+    const ext = extensionOf(filename, 'splat')
 
     const key = `${sceneFolder}/${itemId}.${ext}`
     const contentType = SPLAT_MIME_TYPES[ext] || 'application/octet-stream'
 
-    console.log(`Uploading splat: ${key}, size: ${file.buffer.length} bytes`)
-    await save(key, file.buffer, contentType)
+    console.log(`Uploading splat: ${key}, size: ${file.size} bytes`)
+    await saveFile(key, file.path, contentType)
     console.log(`Splat uploaded successfully: ${key}`)
 
     const url = getPublicUrl(key)
@@ -357,6 +412,8 @@ router.post('/upload-splat', upload.single('splat'), async (req, res) => {
   } catch (error) {
     console.error('Error uploading splat:', error)
     res.status(500).json({ error: 'Failed to upload splat' })
+  } finally {
+    removeTempFiles(req.file?.path)
   }
 })
 
@@ -721,67 +778,66 @@ router.post('/discard-gif-preview', async (req, res) => {
   }
 })
 
-// Process a video (crop, speed change, trim) and save
+// Process a video (crop, speed change, trim, timer) and save. The video is read and written as files,
+// never loaded into memory, so it can be any size.
 router.post('/crop-video', async (req, res) => {
-  const tempDir = os.tmpdir()
-  const inputPath = path.join(tempDir, `video-input-${uuidv4()}.mp4`)
-  const intermediatePath = path.join(tempDir, `video-intermediate-${uuidv4()}.mp4`)
-  const outputPath = path.join(tempDir, `video-output-${uuidv4()}.mp4`)
-
-  // Helper to clean up temp files
-  const cleanup = () => {
-    try { if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath) } catch { /* ignore */ }
-    try { if (fs.existsSync(intermediatePath)) fs.unlinkSync(intermediatePath) } catch { /* ignore */ }
-    try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath) } catch { /* ignore */ }
-  }
+  const intermediatePath = tempFilePath('video-intermediate', 'mp4')
+  const outputPath = tempFilePath('video-output', 'mp4')
+  let input: LocalFile | null = null
+  // The client going away before the response (it cancelled) stops the render
+  const cancelled = new AbortController()
+  res.on('close', () => {
+    if (!res.writableFinished) cancelled.abort()
+  })
 
   try {
     const { sceneId, videoId, cropRect, speed, removeAudio, trim, extension } = req.body
-    console.log('crop-video request:', { sceneId, videoId, cropRect, speed, removeAudio, trim, extension })
+    console.log('crop-video request:', { sceneId, videoId, cropRect, speed, removeAudio, trim, extension, timer: req.body.timer })
     if (!sceneId || !videoId) {
       return res.status(400).json({ error: 'sceneId and videoId are required' })
     }
+    if (!uuidValidate(sceneId) || !uuidValidate(videoId)) {
+      return res.status(400).json({ error: 'Invalid scene ID or video ID format' })
+    }
     const hasTrim = trim && (trim.start > 0 || trim.end > 0)
-    if (!cropRect && (!speed || speed === 1) && !removeAudio && !hasTrim) {
-      console.log('crop-video rejected: no cropRect, speed is 1 or undefined, removeAudio is false, and no trim')
-      return res.status(400).json({ error: 'cropRect, speed change, removeAudio, or trim is required' })
+    const timer = parseTimer(req.body.timer)
+    if (!cropRect && (!speed || speed === 1) && !removeAudio && !hasTrim && !timer) {
+      console.log('crop-video rejected: no cropRect, speed is 1 or undefined, removeAudio is false, no trim, and no timer')
+      return res.status(400).json({ error: 'cropRect, speed change, removeAudio, trim, or timer is required' })
     }
 
-    // Construct the source video URL from scene and video IDs
-    // Use provided extension or default to mp4
-    const sourceExt = extension || 'mp4'
+    // The source video's file, from the scene and video IDs (extension defaults to mp4)
+    const sourceExt = extensionOf(`.${extension || 'mp4'}`, 'mp4')
     const sceneFolder = `${(req.params as Record<string, string>).workspace}/${sceneId}`
     const sourceKey = `${sceneFolder}/${videoId}.${sourceExt}`
-    let sourceUrl = getPublicUrl(sourceKey)
-
-    // For local URLs, convert to absolute URLs for fetching
-    if (sourceUrl.startsWith('/api/local-files/')) {
-      sourceUrl = `http://localhost:${process.env.PORT || 4000}${sourceUrl}`
+    input = await openAsFile(sourceKey)
+    if (!input) {
+      return res.status(400).json({ error: `Source video not found: ${sourceKey}` })
     }
 
-    // Download video to temp file
-    const response = await fetch(sourceUrl)
-    if (!response.ok) {
-      return res.status(400).json({ error: `Failed to fetch source video: ${sourceUrl}` })
-    }
-    const arrayBuffer = await response.arrayBuffer()
-    fs.writeFileSync(inputPath, Buffer.from(arrayBuffer))
-
-    await applyVideoEdits(inputPath, outputPath, intermediatePath, { cropRect, speed, removeAudio, trim })
-
-    // Read processed video
-    const processedBuffer = fs.readFileSync(outputPath)
+    await applyVideoEdits(
+      input.path, outputPath, intermediatePath, { cropRect, speed, removeAudio, trim, timer },
+      progressReporter(res), cancelled.signal
+    )
+    // Cancelled just as it finished: the edited file already stored is left as it was
+    if (cancelled.signal.aborted) throw new Error('Cancelled')
+    const fileSize = fs.statSync(outputPath).size
 
     // Save to storage with .crop suffix
     const outputKey = `${sceneFolder}/${videoId}.crop.mp4`
-    await save(outputKey, processedBuffer, 'video/mp4')
+    await saveFile(outputKey, outputPath, 'video/mp4')
 
-    cleanup()
-    res.json({ success: true, fileSize: processedBuffer.length })
+    res.json({ success: true, fileSize })
   } catch (error) {
-    cleanup()
+    if (cancelled.signal.aborted) {
+      console.log('crop-video cancelled by the client')
+      return
+    }
     console.error('Error processing video:', error)
     res.status(500).json({ error: 'Failed to process video' })
+  } finally {
+    input?.release()
+    removeTempFiles(intermediatePath, outputPath)
   }
 })
 
@@ -837,17 +893,18 @@ function encodeGif(
   })
 }
 
-// Downloaded video sources for Convert to GIF previews, reused while the settings change.
+// Opened video sources for Convert to GIF previews, reused while the settings change.
 // Map order gives LRU eviction; entries also expire so edits made later are picked up.
+// Entries are released, never deleted: with local storage the file is the stored video itself.
 const GIF_PREVIEW_SOURCE_TTL_MS = 5 * 60 * 1000
 const GIF_PREVIEW_SOURCE_MAX = 4
-const gifPreviewSources = new Map<string, { file: string; duration: number; usedAt: number }>()
+const gifPreviewSources = new Map<string, { file: string; duration: number; usedAt: number; release: () => void }>()
 
 function pruneGifPreviewSources(): void {
   const cutoff = Date.now() - GIF_PREVIEW_SOURCE_TTL_MS
   for (const [key, source] of gifPreviewSources) {
     if (source.usedAt < cutoff || gifPreviewSources.size > GIF_PREVIEW_SOURCE_MAX) {
-      try { fs.unlinkSync(source.file) } catch { /* ignore */ }
+      try { source.release() } catch { /* ignore */ }
       gifPreviewSources.delete(key)
     }
   }
@@ -885,14 +942,17 @@ router.post('/video-gif-preview', async (req, res) => {
     if (source) {
       gifPreviewSources.delete(sourceKey)
     } else {
-      const sourceBuffer = await loadAsBuffer(sourceKey)
-      if (!sourceBuffer) {
+      const opened = await openAsFile(sourceKey)
+      if (!opened) {
         return res.status(404).json({ error: 'Source file not found' })
       }
-      const file = path.join(os.tmpdir(), `video-gif-source-${uuidv4()}.${extension}`)
-      fs.writeFileSync(file, sourceBuffer)
-      const { duration } = await probeVideo(file)
-      source = { file, duration, usedAt: 0 }
+      try {
+        const { duration } = await probeVideo(opened.path)
+        source = { file: opened.path, duration, usedAt: 0, release: opened.release }
+      } catch (error) {
+        opened.release()
+        throw error
+      }
     }
     source.usedAt = Date.now()
     gifPreviewSources.set(sourceKey, source)
@@ -952,13 +1012,8 @@ router.post('/commit-gif-preview', async (req, res) => {
 router.post('/convert-media', async (req, res) => {
   const tempDir = os.tmpdir()
   const tempId = uuidv4()
-  const inputPath = path.join(tempDir, `convert-input-${tempId}`)
   const outputPath = path.join(tempDir, `convert-output-${tempId}`)
-
-  const cleanup = () => {
-    try { if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath) } catch { /* ignore */ }
-    try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath) } catch { /* ignore */ }
-  }
+  let input: LocalFile | null = null
 
   try {
     const { sceneId, itemId, targetFormat, isEdit, extension, gifOptions } = req.body
@@ -974,6 +1029,9 @@ router.post('/convert-media', async (req, res) => {
     if (!extension) {
       return res.status(400).json({ error: 'extension is required' })
     }
+    if (!/^[a-z0-9]{1,5}$/i.test(extension)) {
+      return res.status(400).json({ error: 'Invalid extension' })
+    }
     // Optional video → GIF settings: frame rate, uniform scale, nearest-neighbour upscaling
     const optionsError = validateGifOptions(gifOptions)
     if (optionsError) return res.status(400).json({ error: optionsError })
@@ -981,36 +1039,28 @@ router.post('/convert-media', async (req, res) => {
     const sceneFolder = `${(req.params as Record<string, string>).workspace}/${sceneId}`
     const sourceKey = `${sceneFolder}/${itemId}${isEdit ? '.crop' : ''}.${extension}`
 
-    // Load source file from storage
-    const sourceBuffer = await loadAsBuffer(sourceKey)
-    if (!sourceBuffer) {
+    // The source file, read in place rather than loaded into memory
+    input = await openAsFile(sourceKey)
+    if (!input) {
       return res.status(404).json({ error: 'Source file not found' })
     }
-
-    // Write source to temp file
-    const inputExt = extension
-    const inputFile = `${inputPath}.${inputExt}`
+    const inputFile = input.path
     const outputExt = targetFormat === 'gif' ? 'gif' : 'mp4'
     const outputFile = `${outputPath}.${outputExt}`
-    fs.writeFileSync(inputFile, sourceBuffer)
 
     if (targetFormat === 'gif') {
       await encodeGif(inputFile, outputFile, gifOptions)
     } else {
       // GIF → MP4: H.264 encode
-      await new Promise<void>((resolve, reject) => {
+      await encodeH264('standard', (videoOptions) => new Promise<void>((resolve, reject) => {
         ffmpeg(inputFile)
-          .outputOptions([
-            '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
-            '-movflags', '+faststart',
-            '-pix_fmt', 'yuv420p',
-          ])
+          .outputOptions([...videoOptions, '-movflags', '+faststart'])
           .noAudio()
           .output(outputFile)
           .on('end', () => resolve())
           .on('error', (err) => reject(err))
           .run()
-      })
+      }))
     }
 
     // Get output dimensions using ffprobe
@@ -1034,17 +1084,13 @@ router.post('/convert-media', async (req, res) => {
 
     const url = getPublicUrl(outputKey)
 
-    // Clean up temp files (with extensions)
-    try { if (fs.existsSync(inputFile)) fs.unlinkSync(inputFile) } catch { /* ignore */ }
-    try { if (fs.existsSync(outputFile)) fs.unlinkSync(outputFile) } catch { /* ignore */ }
-
     res.json({ success: true, url, newItemId, width, height, fileSize: outputBuffer.length })
   } catch (error) {
-    cleanup()
-    // Also try cleaning up files with extensions
-    try { fs.readdirSync(os.tmpdir()).filter(f => f.includes(tempId)).forEach(f => fs.unlinkSync(path.join(os.tmpdir(), f))) } catch { /* ignore */ }
     console.error('Error converting media:', error)
     res.status(500).json({ error: 'Failed to convert media' })
+  } finally {
+    input?.release()
+    removeTempFiles(`${outputPath}.gif`, `${outputPath}.mp4`)
   }
 })
 

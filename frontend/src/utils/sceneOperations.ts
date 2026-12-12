@@ -92,7 +92,7 @@ export interface ConvertToVideoResult {
 
 /** The server-side file a video converts from: its edited version if it has edits, else the original */
 function videoSourceFile(videoItem: VideoItem): { hasEdit: boolean; extension: string } {
-  const hasEdit = !!(videoItem.cropRect || videoItem.speedFactor || videoItem.removeAudio || videoItem.trim)
+  const hasEdit = !!(videoItem.cropRect || videoItem.speedFactor || videoItem.removeAudio || videoItem.trim || videoItem.timer)
   // Edited videos are always saved as mp4; original uses source extension
   const extension = hasEdit ? 'mp4' : getExtensionFromSrc(videoItem.src, 'mp4')
   return { hasEdit, extension }

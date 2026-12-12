@@ -1,5 +1,6 @@
 import { ACTIVE_WORKSPACE } from './workspace'
 import { validateUuid } from '../utils/validation'
+import type { VideoTimer } from '../types'
 
 const API_BASE = `/api/w/${ACTIVE_WORKSPACE}/video-tools`
 
@@ -8,6 +9,7 @@ export interface VideoEdits {
   speed?: number
   removeAudio?: boolean
   trim?: { start: number; end: number }
+  timer?: VideoTimer
 }
 
 export type ClipTransition = 'cut' | 'crossfade' | 'dip'

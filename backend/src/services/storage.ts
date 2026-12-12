@@ -2,6 +2,7 @@ import dotenv from 'dotenv'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
+import { randomUUID } from 'crypto'
 import * as s3 from './s3.js'
 import * as disk from './diskStorage.js'
 
@@ -9,8 +10,21 @@ dotenv.config()
 
 export type StorageMode = 'online' | 'local'
 
+/** A stored file available on disk, e.g. as input for ffmpeg. Call release() when done with it. */
+export interface LocalFile {
+  path: string
+  /** Deletes the file if it's a temporary download; does nothing if it's the stored file itself */
+  release: () => void
+}
+
 export interface StorageService {
   save(key: string, data: string | Buffer, contentType?: string): Promise<void>
+  /** Saves a file from disk without loading it into memory. The file is moved: it's gone afterwards. */
+  saveFile(key: string, sourcePath: string, contentType?: string): Promise<void>
+  /** A stored file as a file on disk, without loading it into memory; null if there's no such file */
+  openAsFile(key: string): Promise<LocalFile | null>
+  /** Copies a stored file to another key without loading it into memory; its size, or null if there's no such file */
+  copy(sourceKey: string, destKey: string, contentType?: string): Promise<number | null>
   load(key: string): Promise<string | null>
   loadAsBuffer(key: string): Promise<Buffer | null>
   list(prefix: string): Promise<string[]>
@@ -98,6 +112,27 @@ const s3Storage: StorageService = {
   async save(key: string, data: string | Buffer, contentType?: string): Promise<void> {
     return s3.saveToS3(key, data, contentType)
   },
+  async saveFile(key: string, sourcePath: string, contentType?: string): Promise<void> {
+    return s3.saveFileToS3(key, sourcePath, contentType)
+  },
+  async openAsFile(key: string): Promise<LocalFile | null> {
+    // Streamed down to a temp file, which release() deletes
+    const file = path.join(getUploadTempDir(), `download-${randomUUID()}${path.extname(key)}`)
+    if (!(await s3.downloadFromS3ToFile(key, file))) return null
+    return { path: file, release: () => fs.rmSync(file, { force: true }) }
+  },
+  async copy(sourceKey: string, destKey: string, contentType?: string): Promise<number | null> {
+    // Down to a temp file and back up, which works at any size (a single S3 copy stops at 5 GB)
+    const file = await this.openAsFile(sourceKey)
+    if (!file) return null
+    try {
+      const { size } = fs.statSync(file.path)
+      await s3.saveFileToS3(destKey, file.path, contentType)
+      return size
+    } finally {
+      file.release()
+    }
+  },
   async load(key: string): Promise<string | null> {
     return s3.loadFromS3(key)
   },
@@ -141,6 +176,17 @@ const diskStorage: StorageService = {
   async save(key: string, data: string | Buffer, contentType?: string): Promise<void> {
     return disk.saveToDisk(key, data, contentType)
   },
+  async saveFile(key: string, sourcePath: string): Promise<void> {
+    return disk.saveFileToDisk(key, sourcePath)
+  },
+  async openAsFile(key: string): Promise<LocalFile | null> {
+    // The stored file itself: nothing is copied, and there's nothing to clean up
+    const file = await disk.findOnDisk(key)
+    return file ? { path: file, release: () => {} } : null
+  },
+  async copy(sourceKey: string, destKey: string): Promise<number | null> {
+    return disk.copyOnDisk(sourceKey, destKey)
+  },
   async load(key: string): Promise<string | null> {
     return disk.loadFromDisk(key)
   },
@@ -176,6 +222,59 @@ export async function save(
   contentType?: string
 ): Promise<void> {
   return getStorageService().save(key, data, contentType)
+}
+
+/** Saves a file from disk without loading it into memory. The file is moved: it's gone afterwards. */
+export async function saveFile(
+  key: string,
+  sourcePath: string,
+  contentType?: string
+): Promise<void> {
+  return getStorageService().saveFile(key, sourcePath, contentType)
+}
+
+/**
+ * A stored file as a file on disk, without loading it into memory (for ffmpeg and the like). With
+ * local storage it's the stored file itself, so treat it as read-only; otherwise a temporary
+ * download. Null if there's no such file. Call release() on the result when done with it.
+ */
+export async function openAsFile(key: string): Promise<LocalFile | null> {
+  return getStorageService().openAsFile(key)
+}
+
+/** Copies a stored file to another key without loading it into memory. Returns its size, or null if there's no such file. */
+export async function copy(sourceKey: string, destKey: string, contentType?: string): Promise<number | null> {
+  return getStorageService().copy(sourceKey, destKey, contentType)
+}
+
+/** A path for a new temp file that saveFile can then move into storage cheaply */
+export function tempFilePath(label: string, ext: string): string {
+  return path.join(getUploadTempDir(), `${label}-${randomUUID()}.${ext}`)
+}
+
+/**
+ * Where uploads are written while they arrive (and transcoded), and other temp files that end up
+ * in storage. With local storage it's inside the
+ * storage folder, so saving one is a rename rather than a copy; otherwise the system temp folder.
+ */
+export function getUploadTempDir(): string {
+  const dir = getStorageMode() === 'local'
+    ? path.join(disk.getStoragePath(), 'temp', 'uploads')
+    : path.join(os.tmpdir(), 'gsworkspace-uploads')
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+/** Removes uploads left behind by a server that stopped mid-upload. Call at startup only. */
+export function clearUploadTempDir(): void {
+  try {
+    const dir = getUploadTempDir()
+    for (const name of fs.readdirSync(dir)) {
+      fs.rmSync(path.join(dir, name), { force: true })
+    }
+  } catch (error) {
+    console.warn('Failed to clear the upload temp folder:', error)
+  }
 }
 
 export async function load(key: string): Promise<string | null> {

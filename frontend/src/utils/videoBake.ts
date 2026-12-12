@@ -21,12 +21,13 @@ export function videoEditsOf(item: VideoItem): VideoEdits {
     speed: item.speedFactor && item.speedFactor !== 1 ? item.speedFactor : undefined,
     removeAudio: item.removeAudio || undefined,
     trim: item.trim ? { start: item.trimStart ?? 0, end: item.trimEnd ?? 0 } : undefined,
+    timer: item.timer,
   }
 }
 
 export function hasVideoEdits(item: VideoItem): boolean {
   const e = videoEditsOf(item)
-  return !!(e.cropRect || e.speed || e.removeAudio || (e.trim && (e.trim.start > 0 || e.trim.end > 0)))
+  return !!(e.cropRect || e.speed || e.removeAudio || (e.trim && (e.trim.start > 0 || e.trim.end > 0)) || e.timer)
 }
 
 /** Pixel size of what the video item shows: its crop (as rendered, with even dimensions) or the full frame */
@@ -37,15 +38,15 @@ export function videoDisplayPixelSize(item: VideoItem): { width: number; height:
 }
 
 /** The item without any edits or rendered-edit fields */
-function withoutEdits(item: VideoItem): Omit<VideoItem, 'cropRect' | 'cropSrc' | 'cropSrcFileSize' | 'speedFactor' | 'removeAudio' | 'trim' | 'trimStart' | 'trimEnd'> {
+function withoutEdits(item: VideoItem): Omit<VideoItem, 'cropRect' | 'cropSrc' | 'cropSrcFileSize' | 'speedFactor' | 'removeAudio' | 'trim' | 'trimStart' | 'trimEnd' | 'timer'> {
   const {
     cropRect: _cropRect, cropSrc: _cropSrc, cropSrcFileSize: _cropSrcFileSize, speedFactor: _speedFactor,
-    removeAudio: _removeAudio, trim: _trim, trimStart: _trimStart, trimEnd: _trimEnd, ...rest
+    removeAudio: _removeAudio, trim: _trim, trimStart: _trimStart, trimEnd: _trimEnd, timer: _timer, ...rest
   } = item
   return rest
 }
 
-/** Bakes a video's edits (trim, crop, speed, audio removal): the replacement has no edits */
+/** Bakes a video's edits (trim, crop, timer, speed, audio removal): the replacement has no edits */
 export async function bakeVideo(item: VideoItem, sceneId: string): Promise<VideoItem> {
   const newId = uuidv4()
   const result = await bakeVideoEdits(sceneId, item.id, newId, videoEditsOf(item))

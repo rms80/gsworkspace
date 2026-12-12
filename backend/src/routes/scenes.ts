@@ -138,6 +138,7 @@ interface StoredVideoItem extends StoredItemBase {
   trim?: boolean
   trimStart?: number
   trimEnd?: number
+  timer?: { right: number; top: number; fontSize: number; color: string }
 }
 
 interface StoredPromptItem extends StoredItemBase {
@@ -664,6 +665,7 @@ router.post('/:id', async (req, res) => {
             trim: item.trim,
             trimStart: item.trimStart,
             trimEnd: item.trimEnd,
+            timer: item.timer,
           })
         } else {
           console.error(`Failed to save video ${item.id}, skipping from scene`)
@@ -1222,6 +1224,7 @@ router.get('/:id', async (req, res) => {
             trim: item.trim,
             trimStart: item.trimStart,
             trimEnd: item.trimEnd,
+            timer: item.timer,
           }
         } else if (item.type === 'prompt') {
           return {

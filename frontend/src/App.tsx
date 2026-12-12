@@ -1264,7 +1264,7 @@ function App() {
           .catch((err) => console.error('Failed to create server-side crop for duplicate:', err))
       } else if (copy.type === 'video' && !copy.cropSrc && hasVideoEdits(copy)) {
         const edits = videoEditsOf(copy)
-        cropVideo(sceneId, copy.id, edits.cropRect, edits.speed, edits.removeAudio, edits.trim, getVideoExtension(copy.src))
+        cropVideo(sceneId, copy.id, edits.cropRect, edits.speed, edits.removeAudio, edits.trim, getVideoExtension(copy.src), edits.timer)
           .then(async (result) => setCropSrc(copy.id, await getContentUrl(sceneId, copy.id, 'video', 'mp4', true), result.fileSize))
           .catch((err) => console.error('Failed to process edits for duplicated video:', err))
       }

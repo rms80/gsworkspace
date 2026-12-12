@@ -2,13 +2,12 @@ import { Router } from 'express'
 import { validate as uuidValidate, v4 as uuidv4 } from 'uuid'
 import ffmpeg from 'fluent-ffmpeg'
 import * as fs from 'fs'
-import * as path from 'path'
-import * as os from 'os'
-import { save, loadAsBuffer, exists, getPublicUrl, list, del } from '../services/storage.js'
+import { saveFile, openAsFile, copy, exists, getPublicUrl, list, del, tempFilePath, LocalFile } from '../services/storage.js'
 import {
-  applyVideoEdits, hasVideoEdits, probeVideo, resizeVideo, buildConcatFilterGraph,
+  applyVideoEdits, hasVideoEdits, probeVideo, resizeVideo, buildConcatFilterGraph, parseTimer,
   VideoEdits, VideoProbe, ClipTransition,
 } from '../services/videoProcessing.js'
+import { encodeH264 } from '../services/videoEncoder.js'
 
 /**
  * Video tools: duplicate (with edits), bake edits, set resolution, and create a video from clips.
@@ -29,7 +28,7 @@ const TRANSITIONS: ClipTransition[] = ['cut', 'crossfade', 'dip']
 const sceneFolderOf = (req: { params: unknown }, sceneId: string) =>
   `${(req.params as Record<string, string>).workspace}/${sceneId}`
 
-const tempPath = (label: string, ext = 'mp4') => path.join(os.tmpdir(), `video-${label}-${uuidv4()}.${ext}`)
+const tempPath = (label: string, ext = 'mp4') => tempFilePath(`video-${label}`, ext)
 
 function removeFiles(...files: string[]) {
   for (const f of files) {
@@ -46,13 +45,21 @@ async function findVideoSource(sceneFolder: string, videoId: string): Promise<{ 
   return null
 }
 
-/** Copies a stored file to a temp file for ffmpeg */
-async function storageToTempFile(key: string, ext: string): Promise<string> {
-  const buffer = await loadAsBuffer(key)
-  if (!buffer) throw Object.assign(new Error(`File not found: ${key}`), { status: 404 })
-  const file = tempPath('input', ext)
-  fs.writeFileSync(file, buffer)
+/**
+ * A stored file as a file for ffmpeg to read, never loaded into memory (so it can be any size).
+ * Call release() on it when done.
+ */
+async function openStoredFile(key: string): Promise<LocalFile> {
+  const file = await openAsFile(key)
+  if (!file) throw Object.assign(new Error(`File not found: ${key}`), { status: 404 })
   return file
+}
+
+/** Moves a rendered temp file into storage, and returns its size */
+async function saveRendered(key: string, file: string): Promise<number> {
+  const { size } = fs.statSync(file)
+  await saveFile(key, file, 'video/mp4')
+  return size
 }
 
 function parseEdits(body: Record<string, unknown>): VideoEdits {
@@ -62,6 +69,7 @@ function parseEdits(body: Record<string, unknown>): VideoEdits {
     speed: typeof edits.speed === 'number' ? edits.speed : undefined,
     removeAudio: !!edits.removeAudio,
     trim: edits.trim,
+    timer: parseTimer(edits.timer),
   }
 }
 
@@ -84,24 +92,22 @@ router.post('/duplicate', async (req, res) => {
     const source = await findVideoSource(sceneFolder, videoId)
     if (!source) return res.status(404).json({ error: 'Source video not found' })
 
-    const original = await loadAsBuffer(source.key)
-    if (!original) return res.status(404).json({ error: 'Source video not found' })
     const newKey = `${sceneFolder}/${newVideoId}.${source.ext}`
-    await save(newKey, original, `video/${source.ext}`)
+    const fileSize = await copy(source.key, newKey, `video/${source.ext}`)
+    if (fileSize === null) return res.status(404).json({ error: 'Source video not found' })
 
     let cropUrl: string | undefined
     let cropFileSize: number | undefined
     if (copyEdited) {
-      const edited = await loadAsBuffer(`${sceneFolder}/${videoId}.crop.mp4`)
-      if (edited) {
-        const cropKey = `${sceneFolder}/${newVideoId}.crop.mp4`
-        await save(cropKey, edited, 'video/mp4')
+      const cropKey = `${sceneFolder}/${newVideoId}.crop.mp4`
+      const editedSize = await copy(`${sceneFolder}/${videoId}.crop.mp4`, cropKey, 'video/mp4')
+      if (editedSize !== null) {
         cropUrl = getPublicUrl(cropKey)
-        cropFileSize = edited.length
+        cropFileSize = editedSize
       }
     }
 
-    res.json({ success: true, url: getPublicUrl(newKey), fileSize: original.length, cropUrl, cropFileSize })
+    res.json({ success: true, url: getPublicUrl(newKey), fileSize, cropUrl, cropFileSize })
   } catch (error) {
     sendError(res, error, 'Failed to duplicate video')
   }
@@ -110,6 +116,7 @@ router.post('/duplicate', async (req, res) => {
 // Bake a video's edits (trim, crop, speed, audio removal) into the original file of a new item
 router.post('/bake-edits', async (req, res) => {
   const files: string[] = []
+  let input: LocalFile | null = null
   try {
     const { sceneId, videoId, newVideoId } = req.body
     if (![sceneId, videoId, newVideoId].every((id) => typeof id === 'string' && uuidValidate(id))) {
@@ -122,21 +129,21 @@ router.post('/bake-edits', async (req, res) => {
     const source = await findVideoSource(sceneFolder, videoId)
     if (!source) return res.status(404).json({ error: 'Source video not found' })
 
-    const input = await storageToTempFile(source.key, source.ext)
+    input = await openStoredFile(source.key)
     const intermediate = tempPath('intermediate')
     const output = tempPath('output')
-    files.push(input, intermediate, output)
+    files.push(intermediate, output)
 
-    await applyVideoEdits(input, output, intermediate, edits)
+    await applyVideoEdits(input.path, output, intermediate, edits)
     const probe = await probeVideo(output)
-    const buffer = fs.readFileSync(output)
     const key = `${sceneFolder}/${newVideoId}.mp4`
-    await save(key, buffer, 'video/mp4')
+    const fileSize = await saveRendered(key, output)
 
-    res.json({ success: true, url: getPublicUrl(key), width: probe.width, height: probe.height, fileSize: buffer.length })
+    res.json({ success: true, url: getPublicUrl(key), width: probe.width, height: probe.height, fileSize })
   } catch (error) {
     sendError(res, error, 'Failed to bake video edits')
   } finally {
+    input?.release()
     removeFiles(...files)
   }
 })
@@ -144,6 +151,7 @@ router.post('/bake-edits', async (req, res) => {
 // Resize a video to an exact (even) resolution, saved as the original file of a new item
 router.post('/resize', async (req, res) => {
   const files: string[] = []
+  let input: LocalFile | null = null
   try {
     const { sceneId, videoId, newVideoId, width, height, nearest } = req.body
     if (![sceneId, videoId, newVideoId].every((id) => typeof id === 'string' && uuidValidate(id))) {
@@ -158,36 +166,35 @@ router.post('/resize', async (req, res) => {
     const source = await findVideoSource(sceneFolder, videoId)
     if (!source) return res.status(404).json({ error: 'Source video not found' })
 
-    const input = await storageToTempFile(source.key, source.ext)
+    input = await openStoredFile(source.key)
     const output = tempPath('output')
-    files.push(input, output)
+    files.push(output)
 
-    await resizeVideo(input, output, width, height, !!nearest)
-    const buffer = fs.readFileSync(output)
+    await resizeVideo(input.path, output, width, height, !!nearest)
     const key = `${sceneFolder}/${newVideoId}.mp4`
-    await save(key, buffer, 'video/mp4')
+    const fileSize = await saveRendered(key, output)
 
-    res.json({ success: true, url: getPublicUrl(key), fileSize: buffer.length })
+    res.json({ success: true, url: getPublicUrl(key), fileSize })
   } catch (error) {
     sendError(res, error, 'Failed to resize video')
   } finally {
+    input?.release()
     removeFiles(...files)
   }
 })
 
 // --- Create Video (append clips with transitions) ---
 
-// Downloaded + probed clip inputs, reused across preview renders. Keyed by storage key and a
+// Opened + probed clip inputs, reused across preview renders. Keyed by storage key and a
 // client-supplied version (edited files are re-rendered in place, so their URL changes).
-const clipCache = new Map<string, { path: string; probe: VideoProbe }>()
+// Entries are released, never deleted: with local storage the path is the stored file itself.
+const clipCache = new Map<string, { path: string; probe: VideoProbe; release: () => void }>()
 const CLIP_CACHE_MAX = 12
 
 async function loadClip(sceneFolder: string, clip: { videoId: string; useEdited: boolean; version: string }) {
   let key: string
-  let ext: string
   if (clip.useEdited) {
     key = `${sceneFolder}/${clip.videoId}.crop.mp4`
-    ext = 'mp4'
     if (!(await exists(key))) {
       throw Object.assign(new Error('An edited clip has not finished processing yet'), { status: 404 })
     }
@@ -195,7 +202,6 @@ async function loadClip(sceneFolder: string, clip: { videoId: string; useEdited:
     const source = await findVideoSource(sceneFolder, clip.videoId)
     if (!source) throw Object.assign(new Error(`Source video not found: ${clip.videoId}`), { status: 404 })
     key = source.key
-    ext = source.ext
   }
 
   const cacheKey = `${key}|${clip.version}`
@@ -206,13 +212,19 @@ async function loadClip(sceneFolder: string, clip: { videoId: string; useEdited:
     return cached
   }
 
-  const file = await storageToTempFile(key, ext)
-  const entry = { path: file, probe: await probeVideo(file) }
+  const file = await openStoredFile(key)
+  let entry
+  try {
+    entry = { path: file.path, probe: await probeVideo(file.path), release: file.release }
+  } catch (error) {
+    file.release()
+    throw error
+  }
   clipCache.set(cacheKey, entry)
   while (clipCache.size > CLIP_CACHE_MAX) {
     const [oldKey, old] = clipCache.entries().next().value!
     clipCache.delete(oldKey)
-    removeFiles(old.path)
+    old.release()
   }
   return entry
 }
@@ -272,7 +284,7 @@ router.post('/concat', async (req, res) => {
     }
 
     const sceneFolder = sceneFolderOf(req, sceneId)
-    const loaded = []
+    const loaded: Awaited<ReturnType<typeof loadClip>>[] = []
     for (const c of clips) {
       loaded.push(await loadClip(sceneFolder, { videoId: c.videoId, useEdited: !!c.useEdited, version: String(c.version ?? '') }))
     }
@@ -290,31 +302,36 @@ router.post('/concat', async (req, res) => {
       loaded, transitions, tDuration, width, height, fps, preview ? 'bilinear' : 'lanczos'
     )
 
-    command = ffmpeg()
-    for (const c of loaded) command.input(c.path)
-    command
-      .complexFilter(graph, outputs)
-      .outputOptions([
-        '-c:v', 'libx264',
-        '-preset', preview ? 'ultrafast' : 'medium',
-        '-crf', preview ? '30' : '18',
-        '-pix_fmt', 'yuv420p',
-        '-movflags', '+faststart',
-        ...(outputs.length > 1 ? ['-c:a', 'aac', '-b:a', preview ? '96k' : '192k'] : []),
-      ])
-    await new Promise<void>((resolve, reject) => {
-      command!.output(output)
-        .on('end', () => resolve())
-        .on('error', (err) => reject(err))
-        .run()
-    })
+    const render = (videoOptions: string[]) => {
+      const cmd = ffmpeg()
+      command = cmd
+      for (const c of loaded) cmd.input(c.path)
+      cmd
+        .complexFilter(graph, outputs)
+        .outputOptions([
+          ...videoOptions,
+          '-movflags', '+faststart',
+          ...(outputs.length > 1 ? ['-c:a', 'aac', '-b:a', preview ? '96k' : '192k'] : []),
+        ])
+      return new Promise<void>((resolve, reject) => {
+        cmd.output(output)
+          .on('end', () => resolve())
+          .on('error', (err) => reject(err))
+          .run()
+      })
+    }
+    if (preview) {
+      // Small and rough, to come back quickly: software is as fast as anything for these
+      await render(['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '30', '-pix_fmt', 'yuv420p'])
+    } else {
+      await encodeH264('high', render, () => !aborted)
+    }
 
-    const buffer = fs.readFileSync(output)
     if (preview) {
       await cleanupOldPreviews()
       const previewId = `${Date.now()}-${uuidv4()}`
       const key = `${PREVIEW_PREFIX}${previewId}.mp4`
-      await save(key, buffer, 'video/mp4')
+      await saveRendered(key, output)
       return res.json({
         success: true, url: getPublicUrl(key), previewId, width, height, duration,
         clipDurations: loaded.map((c) => c.probe.duration),
@@ -322,8 +339,8 @@ router.post('/concat', async (req, res) => {
     }
 
     const key = `${sceneFolder}/${newVideoId}.mp4`
-    await save(key, buffer, 'video/mp4')
-    res.json({ success: true, url: getPublicUrl(key), width, height, duration, fileSize: buffer.length })
+    const fileSize = await saveRendered(key, output)
+    res.json({ success: true, url: getPublicUrl(key), width, height, duration, fileSize })
   } catch (error) {
     if (aborted) return
     sendError(res, error, 'Failed to create video')
