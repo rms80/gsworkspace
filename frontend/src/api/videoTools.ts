@@ -46,13 +46,16 @@ export function duplicateVideoFiles(sceneId: string, videoId: string, newVideoId
   )
 }
 
-/** Render a video's edits into the original file of a new item id */
-export function bakeVideoEdits(sceneId: string, videoId: string, newVideoId: string, edits: VideoEdits) {
+/**
+ * Make a video's edits the original file of a new item id. With useRendered the server copies the
+ * edited version it already rendered for the video, if it has one; otherwise it renders the edits.
+ */
+export function bakeVideoEdits(sceneId: string, videoId: string, newVideoId: string, edits: VideoEdits, useRendered: boolean) {
   validateUuid(sceneId, 'scene ID')
   validateUuid(videoId, 'video ID')
   validateUuid(newVideoId, 'new video ID')
   return post<{ url: string; width: number; height: number; fileSize: number }>(
-    'bake-edits', { sceneId, videoId, newVideoId, edits }
+    'bake-edits', { sceneId, videoId, newVideoId, edits, useRendered }
   )
 }
 

@@ -113,12 +113,14 @@ router.post('/duplicate', async (req, res) => {
   }
 })
 
-// Bake a video's edits (trim, crop, speed, audio removal) into the original file of a new item
+// Bake a video's edits (trim, crop, timer, speed, audio removal) into the original file of a new
+// item. With useRendered, the edited version already rendered for the video (<id>.crop.mp4) is
+// copied instead of rendering the edits again; without one, they're rendered.
 router.post('/bake-edits', async (req, res) => {
   const files: string[] = []
   let input: LocalFile | null = null
   try {
-    const { sceneId, videoId, newVideoId } = req.body
+    const { sceneId, videoId, newVideoId, useRendered } = req.body
     if (![sceneId, videoId, newVideoId].every((id) => typeof id === 'string' && uuidValidate(id))) {
       return res.status(400).json({ error: 'Valid sceneId, videoId and newVideoId are required' })
     }
@@ -126,6 +128,17 @@ router.post('/bake-edits', async (req, res) => {
     if (!hasVideoEdits(edits)) return res.status(400).json({ error: 'The video has no edits to bake' })
 
     const sceneFolder = sceneFolderOf(req, sceneId)
+    const key = `${sceneFolder}/${newVideoId}.mp4`
+    if (useRendered) {
+      const fileSize = await copy(`${sceneFolder}/${videoId}.crop.mp4`, key, 'video/mp4')
+      if (fileSize !== null) {
+        input = await openStoredFile(key)
+        if (!input) throw new Error('The copied video is missing')
+        const probe = await probeVideo(input.path)
+        return res.json({ success: true, url: getPublicUrl(key), width: probe.width, height: probe.height, fileSize })
+      }
+    }
+
     const source = await findVideoSource(sceneFolder, videoId)
     if (!source) return res.status(404).json({ error: 'Source video not found' })
 
@@ -136,7 +149,6 @@ router.post('/bake-edits', async (req, res) => {
 
     await applyVideoEdits(input.path, output, intermediate, edits)
     const probe = await probeVideo(output)
-    const key = `${sceneFolder}/${newVideoId}.mp4`
     const fileSize = await saveRendered(key, output)
 
     res.json({ success: true, url: getPublicUrl(key), width: probe.width, height: probe.height, fileSize })

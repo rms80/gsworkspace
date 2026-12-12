@@ -49,7 +49,8 @@ function withoutEdits(item: VideoItem): Omit<VideoItem, 'cropRect' | 'cropSrc' |
 /** Bakes a video's edits (trim, crop, timer, speed, audio removal): the replacement has no edits */
 export async function bakeVideo(item: VideoItem, sceneId: string): Promise<VideoItem> {
   const newId = uuidv4()
-  const result = await bakeVideoEdits(sceneId, item.id, newId, videoEditsOf(item))
+  // The edited version shown for the item is those edits already rendered, so it's reused
+  const result = await bakeVideoEdits(sceneId, item.id, newId, videoEditsOf(item), !!item.cropSrc)
   return {
     ...withoutEdits(item),
     id: newId,
