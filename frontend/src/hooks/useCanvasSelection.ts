@@ -140,6 +140,8 @@ export function useCanvasSelection({
     // order matters to operations like Create GIF (frame order) and MultiCrop (reference image)
     const foundIds = sortByReadingOrder(items
       .filter((item) => {
+        // A docked robot is a side panel, not on the canvas
+        if (item.type === 'coding-robot' && item.dock) return false
         const isMinimizedPdf = item.type === 'pdf' && item.minimized
         const isMinimizedTextFile = item.type === 'text-file' && item.minimized
         let w = isMinimizedPdf ? PDF_MINIMIZED_WIDTH : isMinimizedTextFile ? TEXTFILE_MINIMIZED_WIDTH : item.width

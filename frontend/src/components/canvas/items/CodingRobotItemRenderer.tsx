@@ -34,6 +34,10 @@ interface CodingRobotItemRendererProps {
   onItemClick: (e: Konva.KonvaEventObject<MouseEvent>, id: string) => void
   onUpdateItem: (id: string, changes: Partial<CodingRobotItem>) => void
   onFolderClick: (item: CodingRobotItem) => void
+  /** While dragged: the pointer, relative to the canvas, to show where it would dock */
+  onDockDrag: (item: CodingRobotItem, pointer: { x: number; y: number }) => void
+  /** Dropped: docks it if it was over a dock; true if it did */
+  onDockDrop: (item: CodingRobotItem) => boolean
   onOpenFolder: (item: CodingRobotItem, folder: string) => void
   isEditingLabel: boolean
   onLabelDblClick: (id: string) => void
@@ -50,6 +54,8 @@ export default function CodingRobotItemRenderer({
   onItemClick,
   onUpdateItem,
   onFolderClick,
+  onDockDrag,
+  onDockDrop,
   onOpenFolder,
   isEditingLabel,
   onLabelDblClick,
@@ -67,7 +73,9 @@ export default function CodingRobotItemRenderer({
   const canOpen = browserIsOnServer()
   const pathText = item.rootDirectory ? displayPath(item.rootDirectory) : 'own folder'
   // Sized to the text, so only the text itself is clickable
-  const pathRight = item.width - 30
+  // The folder is set when the session starts, so the button to choose it goes once there is one
+  const canChooseFolder = !item.agentSessionId
+  const pathRight = canChooseFolder ? item.width - 30 : item.width - 8
   const pathMaxWidth = Math.max(0, item.width * 0.6 - 36)
   const pathWidth = useMemo(() => {
     const measured = new Konva.Text({ text: copied ? 'Copied' : pathText, fontSize: PATH_FONT_SIZE }).width()
@@ -100,6 +108,8 @@ export default function CodingRobotItemRenderer({
       onClick={(e) => onItemClick(e, item.id)}
       onDragMove={(e) => {
         const node = e.target
+        const pointer = node.getStage()?.getPointerPosition()
+        if (pointer) onDockDrag(item, pointer)
         setCodingRobotItemTransforms((prev) => {
           const next = new Map(prev)
           next.set(item.id, {
@@ -112,7 +122,12 @@ export default function CodingRobotItemRenderer({
         })
       }}
       onDragEnd={(e) => {
-        onUpdateItem(item.id, { x: snapToGrid(e.target.x()), y: snapToGrid(e.target.y()) })
+        if (onDockDrop(item)) {
+          // Docked: it keeps its old position on the canvas, to return to when undocked
+          e.target.position({ x: item.x, y: item.y })
+        } else {
+          onUpdateItem(item.id, { x: snapToGrid(e.target.x()), y: snapToGrid(e.target.y()) })
+        }
         setCodingRobotItemTransforms((prev) => {
           const next = new Map(prev)
           next.delete(item.id)
@@ -212,7 +227,7 @@ export default function CodingRobotItemRenderer({
         }}
       />
       {/* Change directory button */}
-      <Group
+      {canChooseFolder && <Group
         x={item.width - 24}
         y={4}
         onClick={(e) => {
@@ -248,7 +263,7 @@ export default function CodingRobotItemRenderer({
           fill={buttonHover ? '#f7c45e' : '#f2b33d'}
           listening={false}
         />
-      </Group>
+      </Group>}
       {/* Body area - transparent rect for hit detection, DOM overlay renders on top */}
       <Rect
         y={CODING_ROBOT_HEADER_HEIGHT}
