@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import { save, saveFile, openAsFile, loadAsBuffer, getPublicUrl, list, del, getUploadTempDir, tempFilePath, LocalFile } from '../services/storage.js'
-import { applyVideoEdits, probeVideo, parseTimer, reportProgress, ProgressCallback } from '../services/videoProcessing.js'
+import { applyVideoEdits, probeVideo, parseTimer, parseRetime, reportProgress, ProgressCallback } from '../services/videoProcessing.js'
 import { progressReporter } from '../middleware/keepAlive.js'
 import { encodeH264 } from '../services/videoEncoder.js'
 import { v4 as uuidv4, validate as uuidValidate } from 'uuid'
@@ -778,7 +778,7 @@ router.post('/discard-gif-preview', async (req, res) => {
   }
 })
 
-// Process a video (crop, speed change, trim, timer) and save. The video is read and written as files,
+// Process a video (crop, speed change, trim, timer; or an adaptive retime) and save. The video is read and written as files,
 // never loaded into memory, so it can be any size.
 router.post('/crop-video', async (req, res) => {
   const intermediatePath = tempFilePath('video-intermediate', 'mp4')
@@ -792,7 +792,7 @@ router.post('/crop-video', async (req, res) => {
 
   try {
     const { sceneId, videoId, cropRect, speed, removeAudio, trim, extension } = req.body
-    console.log('crop-video request:', { sceneId, videoId, cropRect, speed, removeAudio, trim, extension, timer: req.body.timer })
+    console.log('crop-video request:', { sceneId, videoId, cropRect, speed, removeAudio, trim, extension, timer: req.body.timer, retime: req.body.retime })
     if (!sceneId || !videoId) {
       return res.status(400).json({ error: 'sceneId and videoId are required' })
     }
@@ -801,9 +801,10 @@ router.post('/crop-video', async (req, res) => {
     }
     const hasTrim = trim && (trim.start > 0 || trim.end > 0)
     const timer = parseTimer(req.body.timer)
-    if (!cropRect && (!speed || speed === 1) && !removeAudio && !hasTrim && !timer) {
-      console.log('crop-video rejected: no cropRect, speed is 1 or undefined, removeAudio is false, no trim, and no timer')
-      return res.status(400).json({ error: 'cropRect, speed change, removeAudio, trim, or timer is required' })
+    const retime = parseRetime(req.body.retime)
+    if (!cropRect && (!speed || speed === 1) && !removeAudio && !hasTrim && !timer && !retime) {
+      console.log('crop-video rejected: no cropRect, speed is 1 or undefined, removeAudio is false, no trim, no timer, and no retime')
+      return res.status(400).json({ error: 'cropRect, speed change, removeAudio, trim, timer, or retime is required' })
     }
 
     // The source video's file, from the scene and video IDs (extension defaults to mp4)
@@ -816,7 +817,7 @@ router.post('/crop-video', async (req, res) => {
     }
 
     await applyVideoEdits(
-      input.path, outputPath, intermediatePath, { cropRect, speed, removeAudio, trim, timer },
+      input.path, outputPath, intermediatePath, { cropRect, speed, removeAudio, trim, timer, retime },
       progressReporter(res), cancelled.signal
     )
     // Cancelled just as it finished: the edited file already stored is left as it was

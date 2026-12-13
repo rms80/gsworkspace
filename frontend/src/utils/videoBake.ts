@@ -9,6 +9,8 @@ import { bakeVideoEdits, duplicateVideoFiles, resizeVideo, VideoEdits } from '..
 
 /** The edits on a video item, in the form the server processes them */
 export function videoEditsOf(item: VideoItem): VideoEdits {
+  // An adaptive retime is in place of the other edits
+  if (item.retime?.some((p) => p.speed !== 1)) return { retime: item.retime }
   const origW = item.originalWidth ?? item.width
   const origH = item.originalHeight ?? item.height
   const crop = item.cropRect
@@ -27,7 +29,7 @@ export function videoEditsOf(item: VideoItem): VideoEdits {
 
 export function hasVideoEdits(item: VideoItem): boolean {
   const e = videoEditsOf(item)
-  return !!(e.cropRect || e.speed || e.removeAudio || (e.trim && (e.trim.start > 0 || e.trim.end > 0)) || e.timer)
+  return !!(e.cropRect || e.speed || e.removeAudio || (e.trim && (e.trim.start > 0 || e.trim.end > 0)) || e.timer || e.retime)
 }
 
 /** Pixel size of what the video item shows: its crop (as rendered, with even dimensions) or the full frame */
@@ -38,10 +40,10 @@ export function videoDisplayPixelSize(item: VideoItem): { width: number; height:
 }
 
 /** The item without any edits or rendered-edit fields */
-function withoutEdits(item: VideoItem): Omit<VideoItem, 'cropRect' | 'cropSrc' | 'cropSrcFileSize' | 'speedFactor' | 'removeAudio' | 'trim' | 'trimStart' | 'trimEnd' | 'timer'> {
+function withoutEdits(item: VideoItem): Omit<VideoItem, 'cropRect' | 'cropSrc' | 'cropSrcFileSize' | 'speedFactor' | 'removeAudio' | 'trim' | 'trimStart' | 'trimEnd' | 'timer' | 'retime'> {
   const {
     cropRect: _cropRect, cropSrc: _cropSrc, cropSrcFileSize: _cropSrcFileSize, speedFactor: _speedFactor,
-    removeAudio: _removeAudio, trim: _trim, trimStart: _trimStart, trimEnd: _trimEnd, timer: _timer, ...rest
+    removeAudio: _removeAudio, trim: _trim, trimStart: _trimStart, trimEnd: _trimEnd, timer: _timer, retime: _retime, ...rest
   } = item
   return rest
 }
@@ -62,10 +64,13 @@ export async function bakeVideo(item: VideoItem, sceneId: string): Promise<Video
 }
 
 /** Bakes a resize to exactly width×height (even), displayed at the same size. Only for unedited videos. */
-export async function bakeVideoResize(item: VideoItem, sceneId: string, width: number, height: number, nearest: boolean): Promise<VideoItem> {
+export async function bakeVideoResize(
+  item: VideoItem, sceneId: string, width: number, height: number, nearest: boolean,
+  onProgress?: (fraction: number) => void, signal?: AbortSignal,
+): Promise<VideoItem> {
   if (hasVideoEdits(item)) throw new Error('Cannot resize a video with edits')
   const newId = uuidv4()
-  const result = await resizeVideo(sceneId, item.id, newId, width, height, nearest)
+  const result = await resizeVideo(sceneId, item.id, newId, width, height, nearest, onProgress, signal)
   return {
     ...withoutEdits(item),
     id: newId,

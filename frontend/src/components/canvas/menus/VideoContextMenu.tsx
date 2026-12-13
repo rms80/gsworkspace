@@ -11,6 +11,7 @@ interface VideoContextMenuProps {
   isOffline: boolean
   onUpdateItem: (id: string, changes: Partial<VideoItem>) => void
   onCrop: (videoId: string) => void
+  onRetime: (videoId: string) => void
   onDuplicate: (videoItem: VideoItem) => void
   onConvertToGif: (videoItem: VideoItem) => void
   onBakeEdits?: (videoId: string) => void
@@ -25,6 +26,7 @@ export default function VideoContextMenu({
   isOffline,
   onUpdateItem,
   onCrop,
+  onRetime,
   onDuplicate,
   onConvertToGif,
   onBakeEdits,
@@ -83,6 +85,16 @@ export default function VideoContextMenu({
     onClose()
   }
 
+  const handleRetime = () => {
+    if (!videoItem) { onClose(); return }
+    onRetime(videoItem.id)
+    onClose()
+  }
+
+  // A video has Crop / Trim edits or an Adaptive Speed retime, not both
+  const hasCropTrimEdits = !!(videoItem?.cropRect || videoItem?.speedFactor || videoItem?.removeAudio || videoItem?.trim || videoItem?.timer)
+  const hasRetime = !!videoItem?.retime
+
   const handleRemoveCrop = async () => {
     if (!videoItem) { onClose(); return }
     // Calculate scale factor from cropped display size
@@ -140,7 +152,11 @@ export default function VideoContextMenu({
       cropSrcFileSize: undefined,
       speedFactor: undefined,
       removeAudio: undefined,
+      trim: undefined,
+      trimStart: undefined,
+      trimEnd: undefined,
       timer: undefined,
+      retime: undefined,
     })
     onClose()
   }
@@ -188,21 +204,37 @@ export default function VideoContextMenu({
       }}
       onClick={(e) => e.stopPropagation()}
     >
-      <button
-        onClick={handleCrop}
-        style={{
-          ...buttonStyle,
-          opacity: isOffline ? 0.5 : 1,
-          cursor: isOffline ? 'not-allowed' : 'pointer',
-        }}
-        disabled={isOffline}
-        onMouseEnter={(e) => !isOffline && (e.currentTarget.style.background = '#4a4a4a')}
-        onMouseLeave={(e) => (e.currentTarget.style.background = 'none')}
-        title={isOffline ? 'Edit unavailable in offline mode' : undefined}
-      >
-        {(videoItem?.cropRect || videoItem?.speedFactor || videoItem?.removeAudio || videoItem?.timer) ? 'Modify Edits' : 'Edit'}
-      </button>
-      {(videoItem?.cropRect || videoItem?.speedFactor || videoItem?.removeAudio || videoItem?.timer) && (
+      {([
+        {
+          label: 'Crop / Trim', onClick: handleCrop, blocked: hasRetime,
+          blockedTitle: 'Remove or bake the Adaptive Speed edit first',
+        },
+        {
+          label: 'Adaptive Speed', onClick: handleRetime, blocked: hasCropTrimEdits,
+          blockedTitle: 'Remove or bake the Crop / Trim edits first',
+        },
+      ]).map(({ label, onClick, blocked, blockedTitle }) => {
+        const disabled = isOffline || blocked
+        return (
+          <button
+            key={label}
+            onClick={disabled ? undefined : onClick}
+            style={{
+              ...buttonStyle,
+              opacity: disabled ? 0.5 : 1,
+              cursor: disabled ? 'not-allowed' : 'pointer',
+            }}
+            disabled={disabled}
+            onMouseEnter={(e) => !disabled && (e.currentTarget.style.background = '#4a4a4a')}
+            onMouseLeave={(e) => (e.currentTarget.style.background = 'none')}
+            title={isOffline ? `${label} unavailable in offline mode` : blocked ? blockedTitle : undefined}
+          >
+            {label}
+          </button>
+        )
+      })}
+      <div style={separatorStyle} />
+      {(hasCropTrimEdits || hasRetime) && (
         <button
           onClick={handleRemoveCrop}
           style={buttonStyle}

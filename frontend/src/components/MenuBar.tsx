@@ -37,6 +37,8 @@ interface MenuBarProps {
   serverName?: string
   workspaceName?: string
   sceneName?: string
+  /** The scene folder's size, shown after the scene's name, e.g. "25mb [7mb unused]" */
+  sceneSize?: string
 }
 
 interface MenuItemDef {
@@ -95,6 +97,7 @@ function MenuBar({
   serverName,
   workspaceName,
   sceneName,
+  sceneSize,
 }: MenuBarProps) {
   const [muted, setMutedState] = useState(() => isMuted())
   const [openMenu, setOpenMenu] = useState<string | null>(null)
@@ -569,7 +572,7 @@ function MenuBar({
         whiteSpace: 'nowrap',
         pointerEvents: 'none',
       }}>
-        {serverName || 'gsworkspace'}{workspaceName ? ` / ${workspaceName}` : ''}{sceneName ? ` / ${sceneName}` : ''}
+        {serverName || 'gsworkspace'}{workspaceName ? ` / ${workspaceName}` : ''}{sceneName ? ` / ${sceneName}` : ''}{sceneName && sceneSize ? ` (${sceneSize})` : ''}
       </span>
       {/* Spacer to push right menus to the right */}
       <div style={{ flex: 1 }} />

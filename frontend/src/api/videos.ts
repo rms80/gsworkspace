@@ -1,5 +1,5 @@
 import { ACTIVE_WORKSPACE } from './workspace'
-import type { VideoTimer } from '../types'
+import type { RetimePoint, VideoTimer } from '../types'
 import { postUploadForm, postUploadFormWithProgress, postWithProgress } from './upload'
 
 const API_BASE = `/api/w/${ACTIVE_WORKSPACE}/items`
@@ -64,9 +64,11 @@ export async function cropVideo(
   /** Called with how far along the server is with rendering it, from 0 to 1 */
   onProgress?: (fraction: number) => void,
   /** Aborting it cancels the processing on the server (with onProgress only) */
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  /** An adaptive retime, in place of the other edits */
+  retime?: RetimePoint[]
 ): Promise<{ fileSize: number }> {
-  const requestBody = { sceneId, videoId, cropRect, speed, removeAudio, trim, extension, timer }
+  const requestBody = { sceneId, videoId, cropRect, speed, removeAudio, trim, extension, timer, retime }
   if (onProgress) {
     try {
       return await postWithProgress<{ fileSize: number }>(

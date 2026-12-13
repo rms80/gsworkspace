@@ -76,6 +76,8 @@ import { useVideoToGifMode } from '../hooks/useVideoToGifMode'
 import VideoToGifOverlay from './canvas/overlays/VideoToGifOverlay'
 import { MODAL_PANEL_WIDTH, MODAL_PANEL_GAP } from './canvas/overlays/ModalBackdrop'
 import { useVideoCropMode } from '../hooks/useVideoCropMode'
+import { useVideoRetimeMode } from '../hooks/useVideoRetimeMode'
+import VideoRetimeOverlay from './canvas/overlays/VideoRetimeOverlay'
 import { usePromptEditing } from '../hooks/usePromptEditing'
 import { usePulseAnimation } from '../hooks/usePulseAnimation'
 import { useGifAnimation } from '../hooks/useGifAnimation'
@@ -117,6 +119,9 @@ interface InfiniteCanvasProps {
   onDuplicateItems?: (ids: string[]) => void
   onBakeVideoEdits?: (ids: string[]) => void
   onSetResolutions?: (targets: { id: string; width: number; height: number }[], nearest: boolean) => void
+  /** Videos being re-encoded on the server: id -> percent done (null before any is known) */
+  videoJobs?: Map<string, number | null>
+  onCancelVideoJob?: (id: string) => void
   onRunPrompt: (promptId: string) => void
   runningPromptIds: Set<string>
   onRunImageGenPrompt: (promptId: string) => void
@@ -186,7 +191,7 @@ function setupIframeCtrlWheel(el: HTMLIFrameElement | null) {
   if (el.contentDocument?.readyState === 'complete') attach()
 }
 
-const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function InfiniteCanvas({ items, selectedIds, sceneId, onUpdateItem, onSelectItems, onAddTextAt, onAddImageAt, onAddVideoAt, onDeleteSelected, onCombineTextItems, onBakeCrop, onDuplicateItems, onSetResolutions, onBakeVideoEdits, onRunPrompt, runningPromptIds, onRunImageGenPrompt, runningImageGenPromptIds, onRunHtmlGenPrompt, runningHtmlGenPromptIds, onSendCodingRobotMessage, onStopCodingRobotMessage, onNewCodingRobotSession, runningCodingRobotIds, codingRobotSessions, isOffline, onAddText, onAddPrompt, onAddImageGenPrompt, onAddHtmlGenPrompt, onAddCodingRobot, videoPlaceholders, onUploadVideoAt, onBatchTransform, onAddPdfAt, onTogglePdfMinimized, onAddTextFileAt, onToggleTextFileMinimized, onAddModel3DAt, onToggleModel3DMinimized, onAddSplatAt, onToggleSplatMinimized, onAddEmbedVideoAt, onQuickPrompt, onQuickImageGenPrompt }, ref) {
+const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function InfiniteCanvas({ items, selectedIds, sceneId, onUpdateItem, onSelectItems, onAddTextAt, onAddImageAt, onAddVideoAt, onDeleteSelected, onCombineTextItems, onBakeCrop, onDuplicateItems, onSetResolutions, videoJobs, onCancelVideoJob, onBakeVideoEdits, onRunPrompt, runningPromptIds, onRunImageGenPrompt, runningImageGenPromptIds, onRunHtmlGenPrompt, runningHtmlGenPromptIds, onSendCodingRobotMessage, onStopCodingRobotMessage, onNewCodingRobotSession, runningCodingRobotIds, codingRobotSessions, isOffline, onAddText, onAddPrompt, onAddImageGenPrompt, onAddHtmlGenPrompt, onAddCodingRobot, videoPlaceholders, onUploadVideoAt, onBatchTransform, onAddPdfAt, onTogglePdfMinimized, onAddTextFileAt, onToggleTextFileMinimized, onAddModel3DAt, onToggleModel3DMinimized, onAddSplatAt, onToggleSplatMinimized, onAddEmbedVideoAt, onQuickPrompt, onQuickImageGenPrompt }, ref) {
   // Refs
   const containerRef = useRef<HTMLDivElement>(null)
   const stageRef = useRef<Konva.Stage>(null)
@@ -392,6 +397,20 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
     applyOrCancelCrop: applyOrCancelVideoCrop,
   } = useVideoCropMode({ items, sceneId, isOffline, onUpdateItem })
 
+  // 3c. Adaptive Speed (retime) mode: a video's other editor, used in place of crop mode
+  const retime = useVideoRetimeMode({ items, sceneId, isOffline, onUpdateItem })
+  const { retimingVideoId } = retime
+  // The video open in either editor, and what leaving it does, for the canvas's click and key handling
+  const editingVideoId = croppingVideoId ?? retimingVideoId
+  const applyOrCancelVideoEdit = croppingVideoId ? applyOrCancelVideoCrop : retime.applyOrCancel
+  // Opens the editor for the kind of edit a video has: Adaptive Speed if it's retimed, else Crop / Trim
+  const startRetime = retime.start
+  const startVideoEdit = useCallback((...args: Parameters<typeof startVideoCrop>) => {
+    const item = items.find((i) => i.id === args[0])
+    if (item?.type === 'video' && item.retime) startRetime(args[0])
+    else startVideoCrop(...args)
+  }, [items, startRetime, startVideoCrop])
+
   // 4. Prompt editing hooks (x3)
   const promptEditing = usePromptEditing({ items, onUpdateItem }, 'prompt')
   const imageGenPromptEditing = usePromptEditing({ items, onUpdateItem }, 'image-gen-prompt')
@@ -421,8 +440,8 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
     onSelectItems,
     croppingImageId,
     applyCrop,
-    croppingVideoId,
-    applyOrCancelVideoCrop: applyOrCancelVideoCrop,
+    croppingVideoId: editingVideoId,
+    applyOrCancelVideoCrop: applyOrCancelVideoEdit,
     multiCropActive: !!multiCrop.session,
     applyMultiCrop: multiCrop.apply,
     resolutionActive: !!resolution.session,
@@ -474,12 +493,12 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
     items,
     onSelectItems,
     croppingImageId,
-    croppingVideoId,
+    croppingVideoId: editingVideoId,
     setCroppingImageId,
     setPendingCropRect,
     applyCrop,
-    applyOrCancelVideoCrop,
-    startVideoCrop,
+    applyOrCancelVideoCrop: applyOrCancelVideoEdit,
+    startVideoCrop: startVideoEdit,
     loadedImages,
     screenToCanvas,
     mousePos: clipboard.mousePos,
@@ -1639,7 +1658,7 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
             )
           } else if (item.type === 'video') {
             // Hide the video item when it's being cropped/edited
-            if (croppingVideoId === item.id) return null
+            if (editingVideoId === item.id) return null
             return (
               <VideoItemRenderer
                 key={item.id}
@@ -2586,8 +2605,8 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
         .filter((item) => item.type === 'video')
         .map((item) => {
           if (item.type !== 'video') return null
-          // Don't render normal overlay when cropping this video
-          if (croppingVideoId === item.id) return null
+          // Don't render normal overlay when cropping or retiming this video
+          if (editingVideoId === item.id) return null
           const transform = videoItemTransforms.get(item.id)
           return (
             <VideoOverlay
@@ -2673,6 +2692,7 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
             trimStart={videoPendingTrimStart}
             trimEnd={videoPendingTrimEnd}
             timer={videoPendingTimer}
+            onAspectLockChange={(locked) => onUpdateItem(videoItem.id, { cropAspectLocked: locked || undefined })}
             stageScale={stageScale}
             stagePos={stagePos}
             onCropChange={setVideoPendingCropRect}
@@ -2682,6 +2702,75 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
             onTrimStartChange={setVideoPendingTrimStart}
             onTrimEndChange={setVideoPendingTrimEnd}
             onTimerChange={setVideoPendingTimer}
+          />
+        )
+      })()}
+
+      {/* Adaptive Speed (retime) editor */}
+      {retimingVideoId && (() => {
+        const videoItem = items.find((i) => i.id === retimingVideoId && i.type === 'video') as VideoItem | undefined
+        if (!videoItem) return null
+        return (
+          <VideoRetimeOverlay
+            item={videoItem}
+            points={retime.points}
+            stageScale={stageScale}
+            stagePos={stagePos}
+            onPointsChange={retime.setPoints}
+            onApply={retime.apply}
+            onCancel={retime.cancel}
+          />
+        )
+      })()}
+
+      {/* Processing overlays for videos being rendered by Create Video */}
+      {videoCreate.jobs.map((job) => (
+        <ProcessingOverlay
+          key={`create-${job.id}`}
+          x={job.rect.x}
+          y={job.rect.y}
+          width={job.rect.width}
+          height={job.rect.height}
+          stageScale={stageScale}
+          stagePos={stagePos}
+          message={job.progress === null ? 'Creating video...' : `Creating video... ${job.progress}%`}
+          onCancel={() => videoCreate.cancelJob(job.id)}
+        />
+      ))}
+
+      {/* Processing overlays for videos being re-encoded (Set Resolution) */}
+      {videoJobs && Array.from(videoJobs, ([id, percent]) => {
+        const videoItem = items.find((i) => i.id === id && i.type === 'video') as VideoItem | undefined
+        if (!videoItem) return null
+        return (
+          <ProcessingOverlay
+            key={`job-${id}`}
+            x={videoItem.x}
+            y={videoItem.y}
+            width={videoItem.width * (videoItem.scaleX ?? 1)}
+            height={videoItem.height * (videoItem.scaleY ?? 1)}
+            stageScale={stageScale}
+            stagePos={stagePos}
+            message={percent === null ? 'Processing video...' : `Processing video... ${percent}%`}
+            onCancel={onCancelVideoJob ? () => onCancelVideoJob(id) : undefined}
+          />
+        )
+      })}
+
+      {/* Processing overlay for a retime being rendered */}
+      {retime.processingVideoId && (() => {
+        const videoItem = items.find((i) => i.id === retime.processingVideoId && i.type === 'video') as VideoItem | undefined
+        if (!videoItem) return null
+        return (
+          <ProcessingOverlay
+            x={videoItem.x}
+            y={videoItem.y}
+            width={videoItem.width * (videoItem.scaleX ?? 1)}
+            height={videoItem.height * (videoItem.scaleY ?? 1)}
+            stageScale={stageScale}
+            stagePos={stagePos}
+            message={retime.processingProgress === null ? 'Processing video...' : `Processing video... ${retime.processingProgress}%`}
+            onCancel={retime.cancelProcessing}
           />
         )
       })()}
@@ -2951,6 +3040,7 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
               startVideoCrop(videoId, initialCrop, initialSpeed, initialRemoveAudio, initialTrim, initialTrimStart, initialTrimEnd)
             }
           }}
+          onRetime={retime.start}
           onDuplicate={(videoItem) => onDuplicateItems?.([videoItem.id])}
           onConvertToGif={(videoItem) => videoToGif.start(videoItem.id)}
           onBakeEdits={onBakeVideoEdits ? (id) => onBakeVideoEdits([id]) : undefined}

@@ -76,6 +76,16 @@ export async function listUnreferencedFiles(sceneId: string): Promise<Unreferenc
   return response.json()
 }
 
+/** The size of a scene's folder on the server, and how much of it is files the scene doesn't use */
+export async function getSceneSize(sceneId: string): Promise<{ totalBytes: number; unusedBytes: number }> {
+  validateUuid(sceneId, 'scene ID')
+  const response = await fetch(`${API_BASE}/${sceneId}/size`)
+  if (!response.ok) {
+    throw new Error(`Failed to measure scene: ${response.statusText}`)
+  }
+  return response.json()
+}
+
 /**
  * Delete unreferenced data files from a scene folder. Server re-scans before
  * deleting to avoid races with concurrent saves.

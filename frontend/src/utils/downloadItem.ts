@@ -106,7 +106,7 @@ function getImageBlobInfo(imageItem: ImageItem, sceneId: string) {
 }
 
 function getVideoBlobInfo(videoItem: VideoItem, sceneId: string) {
-  const hasEdits = !!(videoItem.cropSrc || videoItem.cropRect || videoItem.speedFactor || videoItem.removeAudio || videoItem.trim || videoItem.timer)
+  const hasEdits = !!(videoItem.cropSrc || videoItem.cropRect || videoItem.speedFactor || videoItem.removeAudio || videoItem.trim || videoItem.timer || videoItem.retime)
   const ext = hasEdits ? 'mp4' : getVideoExtension(videoItem.src)
   const filename = `${videoItem.name || 'video'}.${ext}`
   const exportSrc = videoItem.cropSrc ?? videoItem.src

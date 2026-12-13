@@ -21,6 +21,8 @@ interface VideoCropOverlayProps {
   onTrimStartChange: (start: number) => void
   onTrimEndChange: (end: number) => void
   onTimerChange: (timer: VideoTimer | null) => void
+  /** The aspect ratio lock was switched: it's remembered with the video */
+  onAspectLockChange: (locked: boolean) => void
 }
 
 const SPEED_OPTIONS = [
@@ -97,6 +99,7 @@ export default function VideoCropOverlay({
   onTrimStartChange,
   onTrimEndChange,
   onTimerChange,
+  onAspectLockChange,
 }: VideoCropOverlayProps) {
   const dragStateRef = useRef<DragState | null>(null)
 
@@ -105,7 +108,12 @@ export default function VideoCropOverlay({
   const [timerSelected, setTimerSelected] = useState(false)
   const lastTimerRef = useRef<VideoTimer | null>(timer)
   if (timer) lastTimerRef.current = timer
-  const [lockAspectRatio, setLockAspectRatio] = useState(false)
+  // The lock is remembered with the video; reopened, it holds the crop's ratio as it is
+  const [lockAspectRatio, setLockAspectRatio] = useState(!!item.cropAspectLocked)
+  useEffect(() => {
+    if (lockAspectRatio !== !!item.cropAspectLocked) onAspectLockChange(lockAspectRatio)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lockAspectRatio])
   const aspectRatioRef = useRef(cropRect.width / cropRect.height)
   const [showAspectMenu, setShowAspectMenu] = useState(false)
   const aspectMenuRef = useRef<HTMLDivElement>(null)

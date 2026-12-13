@@ -65,6 +65,18 @@ export interface VideoItem extends BaseItem {
   trimStart?: number    // trim start time in seconds (fractional)
   trimEnd?: number      // trim end time in seconds (fractional)
   timer?: VideoTimer    // a running timer drawn on the encoded video
+  cropAspectLocked?: boolean  // the Crop / Trim editor's aspect ratio lock, remembered
+  /**
+   * An adaptive retime (the Adaptive Speed editor): the video's speed changes at these points. In
+   * order, the first at time 0. It's in place of the edits above: a video has one kind or the other.
+   */
+  retime?: RetimePoint[]
+}
+
+/** Where an adaptive retime changes a video's speed: from `time` (seconds in the original) on */
+export interface RetimePoint {
+  time: number
+  speed: number
 }
 
 /**
