@@ -1,10 +1,11 @@
+import { progressReporter } from '../middleware/keepAlive.js'
 import { Router } from 'express'
 import { validate as uuidValidate, v4 as uuidv4 } from 'uuid'
 import ffmpeg from 'fluent-ffmpeg'
 import * as fs from 'fs'
 import { saveFile, openAsFile, copy, exists, getPublicUrl, list, del, tempFilePath, LocalFile } from '../services/storage.js'
 import {
-  applyVideoEdits, hasVideoEdits, probeVideo, resizeVideo, buildConcatFilterGraph, parseTimer,
+  applyVideoEdits, hasVideoEdits, reportProgress, probeVideo, resizeVideo, buildConcatFilterGraph, parseTimer, parseRetime,
   VideoEdits, VideoProbe, ClipTransition,
 } from '../services/videoProcessing.js'
 import { encodeH264 } from '../services/videoEncoder.js'
@@ -70,6 +71,7 @@ function parseEdits(body: Record<string, unknown>): VideoEdits {
     removeAudio: !!edits.removeAudio,
     trim: edits.trim,
     timer: parseTimer(edits.timer),
+    retime: parseRetime(edits.retime),
   }
 }
 
@@ -164,6 +166,11 @@ router.post('/bake-edits', async (req, res) => {
 router.post('/resize', async (req, res) => {
   const files: string[] = []
   let input: LocalFile | null = null
+  // The client going away before the response (it cancelled) stops the encode
+  const cancelled = new AbortController()
+  res.on('close', () => {
+    if (!res.writableFinished) cancelled.abort()
+  })
   try {
     const { sceneId, videoId, newVideoId, width, height, nearest } = req.body
     if (![sceneId, videoId, newVideoId].every((id) => typeof id === 'string' && uuidValidate(id))) {
@@ -182,12 +189,17 @@ router.post('/resize', async (req, res) => {
     const output = tempPath('output')
     files.push(output)
 
-    await resizeVideo(input.path, output, width, height, !!nearest)
+    await resizeVideo(input.path, output, width, height, !!nearest, progressReporter(res), cancelled.signal)
+    if (cancelled.signal.aborted) throw new Error('Cancelled')
     const key = `${sceneFolder}/${newVideoId}.mp4`
     const fileSize = await saveRendered(key, output)
 
     res.json({ success: true, url: getPublicUrl(key), fileSize })
   } catch (error) {
+    if (cancelled.signal.aborted) {
+      console.log('video resize cancelled by the client')
+      return
+    }
     sendError(res, error, 'Failed to resize video')
   } finally {
     input?.release()
@@ -265,9 +277,9 @@ router.post('/concat', async (req, res) => {
   let command: ffmpeg.FfmpegCommand | null = null
   let aborted = false
   res.on('close', () => {
-    if (!res.writableFinished && command) {
+    if (!res.writableFinished) {
       aborted = true
-      command.kill('SIGKILL')
+      command?.kill('SIGKILL')
     }
   })
 
@@ -314,9 +326,12 @@ router.post('/concat', async (req, res) => {
       loaded, transitions, tDuration, width, height, fps, preview ? 'bilinear' : 'lanczos'
     )
 
+    if (aborted) throw new Error('Cancelled')
+    const onProgress = preview ? undefined : progressReporter(res)
     const render = (videoOptions: string[]) => {
       const cmd = ffmpeg()
       command = cmd
+      reportProgress(cmd, duration, onProgress)
       for (const c of loaded) cmd.input(c.path)
       cmd
         .complexFilter(graph, outputs)

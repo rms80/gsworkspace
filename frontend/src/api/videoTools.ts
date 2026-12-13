@@ -1,6 +1,7 @@
 import { ACTIVE_WORKSPACE } from './workspace'
 import { validateUuid } from '../utils/validation'
-import type { VideoTimer } from '../types'
+import { postWithProgress } from './upload'
+import type { RetimePoint, VideoTimer } from '../types'
 
 const API_BASE = `/api/w/${ACTIVE_WORKSPACE}/video-tools`
 
@@ -10,6 +11,8 @@ export interface VideoEdits {
   removeAudio?: boolean
   trim?: { start: number; end: number }
   timer?: VideoTimer
+  /** An adaptive retime, in place of the other edits */
+  retime?: RetimePoint[]
 }
 
 export type ClipTransition = 'cut' | 'crossfade' | 'dip'
@@ -60,11 +63,20 @@ export function bakeVideoEdits(sceneId: string, videoId: string, newVideoId: str
 }
 
 /** Resize a video to an exact (even) resolution, saved as the original file of a new item id */
-export function resizeVideo(sceneId: string, videoId: string, newVideoId: string, width: number, height: number, nearest: boolean) {
+export function resizeVideo(
+  sceneId: string, videoId: string, newVideoId: string, width: number, height: number, nearest: boolean,
+  /** Told how far along the encode is, from 0 to 1 */
+  onProgress?: (fraction: number) => void,
+  /** Aborting it cancels the resize: the server stops encoding */
+  signal?: AbortSignal,
+) {
   validateUuid(sceneId, 'scene ID')
   validateUuid(videoId, 'video ID')
   validateUuid(newVideoId, 'new video ID')
-  return post<{ url: string; fileSize: number }>('resize', { sceneId, videoId, newVideoId, width, height, nearest })
+  return postWithProgress<{ url: string; fileSize: number }>(
+    `${API_BASE}/resize`, { sceneId, videoId, newVideoId, width, height, nearest }, 'Failed to resize video',
+    { onProcessing: onProgress, signal },
+  )
 }
 
 interface ConcatParams {
@@ -89,10 +101,18 @@ export function createVideoPreview(params: ConcatParams, signal?: AbortSignal) {
 }
 
 /** Render clips appended with transitions at full quality, saved as the original file of a new item */
-export function createVideo(params: ConcatParams & { newVideoId: string }) {
+export function createVideo(
+  params: ConcatParams & { newVideoId: string },
+  /** Told how far along the render is, from 0 to 1 */
+  onProgress?: (fraction: number) => void,
+  /** Aborting it cancels the render on the server */
+  signal?: AbortSignal,
+) {
   validateUuid(params.sceneId, 'scene ID')
   validateUuid(params.newVideoId, 'new video ID')
-  return post<{ url: string; width: number; height: number; duration: number; fileSize: number }>('concat', params)
+  return postWithProgress<{ url: string; width: number; height: number; duration: number; fileSize: number }>(
+    `${API_BASE}/concat`, params, 'Failed to create video', { onProcessing: onProgress, signal },
+  )
 }
 
 /** Delete a temporary Create Video preview */

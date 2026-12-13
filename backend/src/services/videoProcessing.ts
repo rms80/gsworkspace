@@ -24,17 +24,114 @@ export interface VideoTimer {
   color: string
 }
 
+/** Where an adaptive retime changes the video's speed: from `time` (seconds in the original) on */
+export interface RetimePoint {
+  time: number
+  speed: number
+}
+
 export interface VideoEdits {
   cropRect?: { x: number; y: number; width: number; height: number }
   speed?: number
   removeAudio?: boolean
   trim?: { start: number; end: number }
   timer?: VideoTimer
+  /**
+   * An adaptive retime: the speed changes at these points, the first of them at the start. It's
+   * an edit of its own kind, in place of all the others (which are ignored when it's given).
+   */
+  retime?: RetimePoint[]
 }
 
 export function hasVideoEdits(edits: VideoEdits): boolean {
   const hasTrim = !!edits.trim && (edits.trim.start > 0 || edits.trim.end > 0)
-  return !!edits.cropRect || (!!edits.speed && edits.speed !== 1) || !!edits.removeAudio || hasTrim || !!edits.timer
+  return !!edits.cropRect || (!!edits.speed && edits.speed !== 1) || !!edits.removeAudio || hasTrim || !!edits.timer ||
+    !!edits.retime
+}
+
+const MAX_RETIME_POINTS = 64
+
+/**
+ * Retime points from a request body, in order and starting at 0, or undefined if there are none,
+ * they aren't valid, or they leave the whole video at normal speed.
+ */
+export function parseRetime(input: unknown): RetimePoint[] | undefined {
+  if (!Array.isArray(input) || input.length === 0 || input.length > MAX_RETIME_POINTS) return undefined
+  const points: RetimePoint[] = []
+  for (const p of input) {
+    const { time, speed } = (p ?? {}) as Record<string, unknown>
+    if (typeof time !== 'number' || typeof speed !== 'number') return undefined
+    if (!Number.isFinite(time) || time < 0 || !(speed >= 0.1 && speed <= 64)) return undefined
+    points.push({ time, speed })
+  }
+  points.sort((a, b) => a.time - b.time)
+  if (points[0].time > 0) points.unshift({ time: 0, speed: 1 })
+  // Of points at the same time, the last one given stands
+  const distinct = points.filter((p, i) => i === points.length - 1 || points[i + 1].time - p.time > 0.001)
+  return distinct.some((p) => p.speed !== 1) ? distinct : undefined
+}
+
+/** The parts of a video a retime plays at each speed, up to the end of the video */
+function retimeSegments(points: RetimePoint[], duration: number) {
+  const within = points.filter((p) => p.time < duration)
+  let outputStart = 0
+  return within.map((p, i) => {
+    const end = i + 1 < within.length ? within[i + 1].time : duration
+    const segment = { start: p.time, end, speed: p.speed, outputStart }
+    outputStart += (end - p.time) / p.speed
+    return segment
+  })
+}
+
+/** Renders an adaptive retime of inputPath to outputPath (mp4): video and audio both change speed */
+async function renderRetime(
+  inputPath: string,
+  outputPath: string,
+  points: RetimePoint[],
+  videoOptions: string[],
+  onProgress?: ProgressCallback,
+  signal?: AbortSignal
+): Promise<void> {
+  const probe = await probeVideo(inputPath)
+  const segments = retimeSegments(points, probe.duration)
+  if (segments.length === 0) throw new Error('The video has no length to retime')
+  const last = segments[segments.length - 1]
+  const outputDuration = last.outputStart + (last.end - last.start) / last.speed
+  const n = (value: number) => String(Math.round(value * 1e6) / 1e6)
+
+  // Video: each frame's time is mapped through the speeds (T is its time in seconds), then frames
+  // are dropped or repeated to hold the original frame rate
+  let mapped = ''
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const s = segments[i]
+    const here = `${n(s.outputStart)}+(T-${n(s.start)})/${n(s.speed)}`
+    mapped = mapped ? `if(lt(T,${n(s.end)}),${here},${mapped})` : here
+  }
+  const graph = [`[0:v]setpts=PTS-STARTPTS,setpts='(${mapped})/TB',fps=${n(Math.min(probe.fps, 120))}[v]`]
+
+  // Audio: cut at the same points, each piece played at its speed (pitch kept), joined back up
+  if (probe.hasAudio) {
+    const pieces = segments.map((_, i) => `[a${i}]`).join('')
+    if (segments.length > 1) graph.push(`[0:a]asplit=${segments.length}${pieces}`)
+    segments.forEach((s, i) => {
+      const source = segments.length > 1 ? `[a${i}]` : '[0:a]'
+      const target = segments.length > 1 ? `[b${i}]` : '[a]'
+      graph.push(`${source}atrim=start=${n(s.start)}:end=${n(s.end)},asetpts=PTS-STARTPTS,${atempoChain(s.speed).join(',')}${target}`)
+    })
+    if (segments.length > 1) {
+      graph.push(`${segments.map((_, i) => `[b${i}]`).join('')}concat=n=${segments.length}:v=0:a=1[a]`)
+    }
+  }
+
+  const cmd = ffmpeg(inputPath)
+    .complexFilter(graph)
+    .outputOptions([
+      '-map', '[v]',
+      ...(probe.hasAudio ? ['-map', '[a]', '-c:a', 'aac', '-b:a', '128k'] : []),
+      ...videoOptions,
+      '-movflags', '+faststart',
+    ])
+  await runCommand(cmd, outputPath, outputDuration, onProgress, signal)
 }
 
 /** A timer from a request body, or undefined if there is none or it isn't valid */
@@ -174,6 +271,10 @@ async function renderVideoEdits(
   onProgress?: ProgressCallback,
   signal?: AbortSignal
 ): Promise<void> {
+  if (edits.retime) {
+    return renderRetime(inputPath, outputPath, edits.retime, videoOptions, onProgress, signal)
+  }
+
   const { cropRect, speed, removeAudio, trim, timer } = edits
   const hasTrim = !!trim && (trim.start > 0 || trim.end > 0)
   const effectiveSpeed = speed && speed !== 1 ? speed : null
@@ -320,13 +421,18 @@ export function probeVideo(filePath: string): Promise<VideoProbe> {
 }
 
 /** Scales a video to exactly width×height (even dimensions for H.264). Audio is copied. */
-export async function resizeVideo(inputPath: string, outputPath: string, width: number, height: number, nearest: boolean): Promise<void> {
+export async function resizeVideo(
+  inputPath: string, outputPath: string, width: number, height: number, nearest: boolean,
+  onProgress?: ProgressCallback, signal?: AbortSignal
+): Promise<void> {
+  // Only needed to tell how far along the encode is
+  const duration = onProgress ? await probeVideo(inputPath).then((probe) => probe.duration, () => 0) : 0
   await encodeH264('high', (videoOptions) => {
     const cmd = ffmpeg(inputPath)
       .videoFilter([`scale=${width}:${height}:flags=${nearest ? 'neighbor' : 'lanczos'}`, 'setsar=1'])
       .outputOptions([...videoOptions, '-movflags', '+faststart', '-c:a', 'copy'])
-    return runCommand(cmd, outputPath)
-  })
+    return runCommand(cmd, outputPath, duration, onProgress, signal)
+  }, () => !signal?.aborted)
 }
 
 export type ClipTransition = 'cut' | 'crossfade' | 'dip'

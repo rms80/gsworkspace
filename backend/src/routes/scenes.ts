@@ -139,6 +139,8 @@ interface StoredVideoItem extends StoredItemBase {
   trimStart?: number
   trimEnd?: number
   timer?: { right: number; top: number; fontSize: number; color: string }
+  cropAspectLocked?: boolean
+  retime?: { time: number; speed: number }[]
 }
 
 interface StoredPromptItem extends StoredItemBase {
@@ -666,6 +668,8 @@ router.post('/:id', async (req, res) => {
             trimStart: item.trimStart,
             trimEnd: item.trimEnd,
             timer: item.timer,
+            cropAspectLocked: item.cropAspectLocked,
+            retime: item.retime,
           })
         } else {
           console.error(`Failed to save video ${item.id}, skipping from scene`)
@@ -1225,6 +1229,8 @@ router.get('/:id', async (req, res) => {
             trimStart: item.trimStart,
             trimEnd: item.trimEnd,
             timer: item.timer,
+            cropAspectLocked: item.cropAspectLocked,
+            retime: item.retime,
           }
         } else if (item.type === 'prompt') {
           return {
@@ -1483,6 +1489,24 @@ async function findUnreferencedFiles(
   }
   return unreferenced
 }
+
+// The size of a scene's folder, and how much of it is files the scene doesn't use
+router.get('/:id/size', async (req, res) => {
+  try {
+    const { id } = req.params
+    const sceneFolder = `${(req.params as Record<string, string>).workspace}/${id}`
+    const entries = await listWithSizes(`${sceneFolder}/`)
+    if (!entries.some((e) => e.key === `${sceneFolder}/scene.json`)) {
+      return res.status(404).json({ error: 'Scene not found' })
+    }
+    const totalBytes = entries.reduce((sum, e) => sum + e.size, 0)
+    const unusedBytes = (await findUnreferencedFiles(sceneFolder)).reduce((sum, f) => sum + f.size, 0)
+    res.json({ totalBytes, unusedBytes })
+  } catch (error) {
+    console.error('Error measuring scene folder:', error)
+    res.status(500).json({ error: 'Failed to measure scene folder' })
+  }
+})
 
 // List unreferenced data files in a scene folder
 router.get('/:id/unreferenced', async (req, res) => {

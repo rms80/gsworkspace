@@ -40,8 +40,20 @@ export interface VideoCreateSession {
   clipDurations: number[] | null
 }
 
+/** A video being rendered on the server after Create, shown on the canvas where it will go */
+export interface VideoCreateJob {
+  id: string
+  rect: { x: number; y: number; width: number; height: number }
+  /** Percent done; null before any is known */
+  progress: number | null
+}
+
 export interface VideoCreateMode {
   session: VideoCreateSession | null
+  /** Videos being rendered; the rest of the app stays usable meanwhile */
+  jobs: VideoCreateJob[]
+  /** Stops a render and reopens the Create Video UI as it was */
+  cancelJob: (id: string) => void
   start: (ids: string[]) => void
   setTransition: (index: number, transition: ClipTransition) => void
   setTransitionDuration: (seconds: number) => void
@@ -65,7 +77,7 @@ function outputSize(clipSizes: { width: number; height: number }[], resolution: 
   }
 }
 
-export function useVideoCreateMode({ items, sceneId, onAddVideoAt, onSelectItems }: UseVideoCreateModeParams): VideoCreateMode {
+export function useVideoCreateMode({ items, sceneId, onAddVideoAt }: UseVideoCreateModeParams): VideoCreateMode {
   const [session, setSession] = useState<VideoCreateSession | null>(null)
   // Incremented whenever a preview render is superseded (new settings, finalize, cancel)
   const previewSeqRef = useRef(0)
@@ -73,6 +85,12 @@ export function useVideoCreateMode({ items, sceneId, onAddVideoAt, onSelectItems
   const previewAbortRef = useRef<AbortController | null>(null)
   // The preview currently shown, so it can be discarded when replaced or the session ends
   const previewIdRef = useRef<string | null>(null)
+
+  const [jobs, setJobs] = useState<VideoCreateJob[]>([])
+  const jobAbortsRef = useRef<Map<string, AbortController>>(new Map())
+  const sessionOpenRef = useRef(false)
+  sessionOpenRef.current = !!session
+  const unmountedRef = useRef(false)
 
   const stopPreviewRender = () => {
     previewSeqRef.current++
@@ -152,27 +170,54 @@ export function useVideoCreateMode({ items, sceneId, onAddVideoAt, onSelectItems
     setSession(null)
   }
 
+  // Create closes the UI and renders in the background, with a progress overlay where the video
+  // will go. Cancelling that (or the render failing) reopens the UI as it was.
   const finalize = async () => {
-    if (!session || session.creating) return
+    if (!session) return
     const s = session
     stopPreviewRender()
-    setSession({ ...s, creating: true })
+    // The preview is kept for now, in case the UI is reopened
+    const previewId = previewIdRef.current
+    previewIdRef.current = null
+    setSession(null)
+
     const newId = uuidv4()
+    const abort = new AbortController()
+    jobAbortsRef.current.set(newId, abort)
+    setJobs((prev) => [...prev, { id: newId, rect: s.rect, progress: null }])
+    const reopen = () => {
+      if (sessionOpenRef.current || unmountedRef.current) {
+        // Something else has taken its place
+        if (previewId) discardVideoPreview(previewId)
+        return
+      }
+      previewIdRef.current = previewId
+      setSession({ ...s, creating: false, previewing: false })
+    }
     try {
       const result = await createVideo({
         sceneId, clips: s.clips, transitions: s.transitions, transitionDuration: s.transitionDuration,
         resolution: s.resolution, newVideoId: newId,
-      })
+      }, (fraction) => {
+        const progress = Math.round(Math.max(0, Math.min(1, fraction)) * 100)
+        setJobs((prev) => prev.map((j) => (j.id === newId ? { ...j, progress } : j)))
+      }, abort.signal)
+      if (previewId) discardVideoPreview(previewId)
+      if (abort.signal.aborted) return
       onAddVideoAt(newId, s.rect.x + s.rect.width / 2, s.rect.y, result.url, s.rect.width, s.rect.height, s.name, result.fileSize, result.width, result.height)
-      onSelectItems([newId])
     } catch (err) {
-      console.error('Failed to create video:', err)
-      alert(`Failed to create video: ${err instanceof Error ? err.message : err}`)
+      if (!abort.signal.aborted) {
+        console.error('Failed to create video:', err)
+        alert(`Failed to create video: ${err instanceof Error ? err.message : err}`)
+      }
+      reopen()
     } finally {
-      discardCurrentPreview()
-      setSession(null)
+      jobAbortsRef.current.delete(newId)
+      setJobs((prev) => prev.filter((j) => j.id !== newId))
     }
   }
+
+  const cancelJob = (id: string) => jobAbortsRef.current.get(id)?.abort()
 
   // Re-render the preview (debounced) whenever the settings change
   const settingsKey = session && !session.creating
@@ -214,10 +259,19 @@ export function useVideoCreateMode({ items, sceneId, onAddVideoAt, onSelectItems
   useModalCapture(!!session, cancel)
 
   // Stop rendering and discard the preview if the canvas unmounts mid-session
-  useEffect(() => () => {
-    stopPreviewRender()
-    discardCurrentPreview()
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+      stopPreviewRender()
+      discardCurrentPreview()
+    }
   }, [])
 
-  return { session, start, setTransition, setTransitionDuration, setResolution, finalize, cancel }
+  // Renders belong to the scene they were started in: leaving it stops them
+  useEffect(() => () => {
+    jobAbortsRef.current.forEach((abort) => abort.abort())
+  }, [sceneId])
+
+  return { session, jobs, cancelJob, start, setTransition, setTransitionDuration, setResolution, finalize, cancel }
 }

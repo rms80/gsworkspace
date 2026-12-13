@@ -24,7 +24,7 @@ import { useAutoSave } from './hooks/useAutoSave'
 import { useAuth } from './hooks/useAuth'
 import { useBackgroundOperations } from './contexts/BackgroundOperationsContext'
 import { CanvasItem, ImageItem, VideoItem, Scene, TextFileFormat, Model3DFormat, SplatFormat } from './types'
-import { saveScene, loadScene, listScenes, deleteScene, loadHistory, isOfflineMode, setOfflineMode, getStorageMode, setStorageMode, StorageMode, getContentUrl } from './api/scenes'
+import { saveScene, loadScene, listScenes, deleteScene, loadHistory, isOfflineMode, setOfflineMode, getStorageMode, setStorageMode, StorageMode, getContentUrl, getSceneSize } from './api/scenes'
 import { getCodingRobotEnabled } from './utils/experimentalSettings'
 import { resolvePosition, randomFixedPosition, centeredAtPoint } from './utils/itemPositioning'
 import {
@@ -154,6 +154,47 @@ function App() {
   const activeHistory = activeSceneId ? historyMap.get(activeSceneId) : null
   const canUndo = activeHistory?.canUndo() ?? false
   const canRedo = activeHistory?.canRedo() ?? false
+
+  // The active scene's folder size on the server, for the title: "25mb", or "25mb [7mb unused]"
+  // when it holds files the scene doesn't use. Measured on opening the scene and again a little
+  // after each change to it (once the change has been saved).
+  const [sceneSize, setSceneSize] = useState<{ sceneId: string; label: string } | null>(null)
+  const sizedSceneRef = useRef<string | null>(null)
+  const [sceneSizeRefresh, setSceneSizeRefresh] = useState(0)
+  const sizeRefreshRef = useRef(0)
+  const activeSceneModifiedAt = activeScene?.modifiedAt
+  useEffect(() => {
+    if (!activeSceneId || storageMode === 'offline') {
+      sizedSceneRef.current = null
+      setSceneSize(null)
+      return
+    }
+    const sceneId = activeSceneId
+    const mb = (bytes: number) => {
+      const value = bytes / (1024 * 1024)
+      // From 1gb up it's given in gb
+      if (value >= 1024) return `${(value / 1024).toFixed(value >= 10240 ? 1 : 2)}gb`
+      return `${value >= 10 || value === 0 ? Math.round(value) : value.toFixed(1)}mb`
+    }
+    let stale = false
+    // Straight away for a scene just switched to; otherwise once its save has had time to land
+    const immediate = sizedSceneRef.current !== sceneId || sizeRefreshRef.current !== sceneSizeRefresh
+    sizeRefreshRef.current = sceneSizeRefresh
+    const delay = immediate ? 500 : 4000
+    const timer = setTimeout(() => {
+      sizedSceneRef.current = sceneId
+      getSceneSize(sceneId).then(({ totalBytes, unusedBytes }) => {
+        if (stale) return
+        // Under 0.05mb unused shows as none
+        const unused = unusedBytes >= 0.05 * 1024 * 1024 ? ` [${mb(unusedBytes)} unused]` : ''
+        setSceneSize({ sceneId, label: `${mb(totalBytes)}${unused}` })
+      }).catch(() => { /* not saved yet, or the server is away: keep what's shown */ })
+    }, delay)
+    return () => {
+      stale = true
+      clearTimeout(timer)
+    }
+  }, [activeSceneId, activeSceneModifiedAt, storageMode, sceneSizeRefresh])
 
   // Get last known server modifiedAt for the active scene
   const lastKnownServerModifiedAt = activeSceneId
@@ -732,6 +773,8 @@ function App() {
       return newMap
     })
     lastSavedHistoryRef.current.delete(id)
+    // The folder just got smaller: measure it again
+    setSceneSizeRefresh((n) => n + 1)
   }, [])
 
   // Item management (operates on active scene)
@@ -1124,6 +1167,8 @@ function App() {
 
   // Replace images/videos with baked versions (see utils/imageBake, utils/videoBake). Each baked
   // item replaces its original in place under a new id; all replacements are one undo step.
+  /** Ids of items whose bake the user cancelled, so its failure isn't reported */
+  const cancelledJobsRef = useRef<Set<string>>(new Set())
   const replaceWithBaked = useCallback(async (
     targets: MediaItem[],
     bake: (item: MediaItem, sceneId: string) => Promise<MediaItem>,
@@ -1140,6 +1185,8 @@ function App() {
         try {
           replacements.set(item.id, await bake(item, sceneId))
         } catch (err) {
+          // Cancelled by the user: nothing to report
+          if (cancelledJobsRef.current.delete(item.id)) return
           console.error(`Failed to ${operationName} for ${item.type} ${item.id}:`, err)
           failed.push(item.name ?? item.id)
         }
@@ -1182,6 +1229,33 @@ function App() {
 
   // Resize each given image (uncropped) or video (unedited) to its target resolution, baked into
   // a new image/video
+  // Videos being re-encoded on the server (id -> percent done, null before any is known), which
+  // the canvas covers with a progress overlay that can cancel them
+  const [videoJobs, setVideoJobs] = useState<Map<string, number | null>>(new Map())
+  const videoJobAbortsRef = useRef<Map<string, AbortController>>(new Map())
+  const runVideoJob = useCallback(async <T,>(
+    id: string, run: (onProgress: (fraction: number) => void, signal: AbortSignal) => Promise<T>
+  ): Promise<T> => {
+    const abort = new AbortController()
+    videoJobAbortsRef.current.set(id, abort)
+    const setProgress = (percent: number | null) => setVideoJobs((prev) => new Map(prev).set(id, percent))
+    setProgress(null)
+    try {
+      return await run((fraction) => setProgress(Math.round(Math.max(0, Math.min(1, fraction)) * 100)), abort.signal)
+    } catch (err) {
+      if (abort.signal.aborted) cancelledJobsRef.current.add(id)
+      throw err
+    } finally {
+      videoJobAbortsRef.current.delete(id)
+      setVideoJobs((prev) => {
+        const next = new Map(prev)
+        next.delete(id)
+        return next
+      })
+    }
+  }, [])
+  const cancelVideoJob = useCallback((id: string) => videoJobAbortsRef.current.get(id)?.abort(), [])
+
   const setResolutions = useCallback((targets: { id: string; width: number; height: number }[], nearest: boolean) => {
     const sizes = new Map(targets.map((t) => [t.id, t]))
     const media = items.filter((i): i is MediaItem =>
@@ -1190,9 +1264,9 @@ function App() {
       const { width, height } = sizes.get(item.id)!
       return item.type === 'image'
         ? bakeResize(item, sceneId, isOffline, width, height, nearest)
-        : bakeVideoResize(item, sceneId, width, height, nearest)
+        : runVideoJob(item.id, (onProgress, signal) => bakeVideoResize(item, sceneId, width, height, nearest, onProgress, signal))
     }, 'set resolution')
-  }, [items, isOffline, replaceWithBaked])
+  }, [items, isOffline, replaceWithBaked, runVideoJob])
 
   // Duplicate images/videos with everything carried over (crop and other edits, size, scale,
   // rotation...). Copies keep their relative layout, are placed below and to the right of the
@@ -1264,7 +1338,7 @@ function App() {
           .catch((err) => console.error('Failed to create server-side crop for duplicate:', err))
       } else if (copy.type === 'video' && !copy.cropSrc && hasVideoEdits(copy)) {
         const edits = videoEditsOf(copy)
-        cropVideo(sceneId, copy.id, edits.cropRect, edits.speed, edits.removeAudio, edits.trim, getVideoExtension(copy.src), edits.timer)
+        cropVideo(sceneId, copy.id, edits.cropRect, edits.speed, edits.removeAudio, edits.trim, getVideoExtension(copy.src), edits.timer, undefined, undefined, edits.retime)
           .then(async (result) => setCropSrc(copy.id, await getContentUrl(sceneId, copy.id, 'video', 'mp4', true), result.fileSize))
           .catch((err) => console.error('Failed to process edits for duplicated video:', err))
       }
@@ -1728,6 +1802,7 @@ function App() {
         serverName={serverName}
         workspaceName={ACTIVE_WORKSPACE}
         sceneName={activeScene?.name}
+        sceneSize={sceneSize && sceneSize.sceneId === activeSceneId ? sceneSize.label : undefined}
       />
       <TabBar
         scenes={openScenes}
@@ -1758,6 +1833,8 @@ function App() {
           onBakeCrop={bakeCrops}
           onDuplicateItems={duplicateItems}
           onSetResolutions={setResolutions}
+          videoJobs={videoJobs}
+          onCancelVideoJob={cancelVideoJob}
           onBakeVideoEdits={bakeVideoEditsOf}
           onRunPrompt={handleRunPrompt}
           runningPromptIds={runningPromptIds}
