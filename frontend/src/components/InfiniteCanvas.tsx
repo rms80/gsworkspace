@@ -3,7 +3,7 @@ import { Stage, Layer, Rect, Group, Text, Transformer } from 'react-konva'
 import Konva from 'konva'
 import { v4 as uuidv4 } from 'uuid'
 import { marked } from 'marked'
-import { CanvasItem, ImageItem, VideoItem, PromptItem, ImageGenPromptItem, HTMLGenPromptItem, PdfItem, TextFileItem, Model3DItem, SplatItem, CodingRobotItem, RobotDock } from '../types'
+import { CanvasItem, TextItem, ImageItem, VideoItem, PromptItem, ImageGenPromptItem, HTMLGenPromptItem, PdfItem, TextFileItem, Model3DItem, SplatItem, CodingRobotItem, RobotDock } from '../types'
 import { CodingRobotSessionView } from '../hooks/useCodingRobotManager'
 import { pickRobotFolder } from '../utils/robotFolder'
 import { openServerFolder } from '../api/agentSessions'
@@ -26,6 +26,7 @@ import ImageContextMenu from './canvas/menus/ImageContextMenu'
 import VideoContextMenu from './canvas/menus/VideoContextMenu'
 import PdfContextMenu from './canvas/menus/PdfContextMenu'
 import TextFileContextMenu from './canvas/menus/TextFileContextMenu'
+import TextContextMenu from './canvas/menus/TextContextMenu'
 import HtmlExportMenu from './canvas/menus/HtmlExportMenu'
 import MultiSelectContextMenu from './canvas/menus/MultiSelectContextMenu'
 import TextItemRenderer from './canvas/items/TextItemRenderer'
@@ -77,6 +78,7 @@ import VideoToGifOverlay from './canvas/overlays/VideoToGifOverlay'
 import { MODAL_PANEL_WIDTH, MODAL_PANEL_GAP } from './canvas/overlays/ModalBackdrop'
 import { useVideoCropMode } from '../hooks/useVideoCropMode'
 import { useVideoRetimeMode } from '../hooks/useVideoRetimeMode'
+import { useVideoCutMode } from '../hooks/useVideoCutMode'
 import VideoRetimeOverlay from './canvas/overlays/VideoRetimeOverlay'
 import { usePromptEditing } from '../hooks/usePromptEditing'
 import { usePulseAnimation } from '../hooks/usePulseAnimation'
@@ -116,7 +118,8 @@ interface InfiniteCanvasProps {
   onDeleteSelected: () => void
   onCombineTextItems?: () => void
   onBakeCrop?: (imageIds: string[]) => void
-  onDuplicateItems?: (ids: string[]) => void
+  /** With inPlace the copies stay where the originals are, under them, and the selection is kept */
+  onDuplicateItems?: (ids: string[], options?: { inPlace?: boolean }) => void
   onBakeVideoEdits?: (ids: string[]) => void
   onSetResolutions?: (targets: { id: string; width: number; height: number }[], nearest: boolean) => void
   /** Videos being re-encoded on the server: id -> percent done (null before any is known) */
@@ -190,6 +193,8 @@ function setupIframeCtrlWheel(el: HTMLIFrameElement | null) {
   el.addEventListener('load', attach)
   if (el.contentDocument?.readyState === 'complete') attach()
 }
+
+const noop = () => {}
 
 const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function InfiniteCanvas({ items, selectedIds, sceneId, onUpdateItem, onSelectItems, onAddTextAt, onAddImageAt, onAddVideoAt, onDeleteSelected, onCombineTextItems, onBakeCrop, onDuplicateItems, onSetResolutions, videoJobs, onCancelVideoJob, onBakeVideoEdits, onRunPrompt, runningPromptIds, onRunImageGenPrompt, runningImageGenPromptIds, onRunHtmlGenPrompt, runningHtmlGenPromptIds, onSendCodingRobotMessage, onStopCodingRobotMessage, onNewCodingRobotSession, runningCodingRobotIds, codingRobotSessions, isOffline, onAddText, onAddPrompt, onAddImageGenPrompt, onAddHtmlGenPrompt, onAddCodingRobot, videoPlaceholders, onUploadVideoAt, onBatchTransform, onAddPdfAt, onTogglePdfMinimized, onAddTextFileAt, onToggleTextFileMinimized, onAddModel3DAt, onToggleModel3DMinimized, onAddSplatAt, onToggleSplatMinimized, onAddEmbedVideoAt, onQuickPrompt, onQuickImageGenPrompt }, ref) {
   // Refs
@@ -401,8 +406,12 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
   const retime = useVideoRetimeMode({ items, sceneId, isOffline, onUpdateItem })
   const { retimingVideoId } = retime
   // The video open in either editor, and what leaving it does, for the canvas's click and key handling
-  const editingVideoId = croppingVideoId ?? retimingVideoId
-  const applyOrCancelVideoEdit = croppingVideoId ? applyOrCancelVideoCrop : retime.applyOrCancel
+  // 3d. Cut to Clips: the same kind of editor, which makes new videos and leaves this one alone
+  const videoCut = useVideoCutMode({ items, sceneId, onAddVideoAt })
+  const { cuttingVideoId } = videoCut
+  const editingVideoId = croppingVideoId ?? retimingVideoId ?? cuttingVideoId
+  // (Clicking off the Cut to Clips tool does nothing: its cuts aren't kept, so it's left on purpose only)
+  const applyOrCancelVideoEdit = croppingVideoId ? applyOrCancelVideoCrop : retimingVideoId ? retime.applyOrCancel : noop
   // Opens the editor for the kind of edit a video has: Adaptive Speed if it's retimed, else Crop / Trim
   const startRetime = retime.start
   const startVideoEdit = useCallback((...args: Parameters<typeof startVideoCrop>) => {
@@ -535,6 +544,7 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
   const videoContextMenuState = useMenuState<{ videoId: string }>()
   const pdfContextMenuState = useMenuState<{ pdfId: string }>()
   const textFileContextMenuState = useMenuState<{ textFileId: string }>()
+  const textContextMenuState = useMenuState<{ textId: string }>()
   const exportMenu = useMenuState<string>()
   const multiSelectContextMenuState = useMenuState<{}>()
 
@@ -839,6 +849,12 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
       }
     }
 
+    // Alt-drag duplicates: copies are left where the dragged items were, so what's dragged away
+    // (and stays selected) is in effect the duplicates
+    if (e.evt?.altKey && onDuplicateItems) {
+      onDuplicateItems(selectedIds.includes(nodeId) ? selectedIds : [nodeId], { inPlace: true })
+    }
+
     multiDragRef.current = {
       dragNodeId: nodeId,
       startNodeX: target.x(),
@@ -846,7 +862,7 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
       otherNodes,
       savedTransformerState,
     }
-  }, [selectedIds, items])
+  }, [selectedIds, items, onDuplicateItems])
 
   const handleLayerDragMove = useCallback((e: Konva.KonvaEventObject<DragEvent>) => {
     if (!multiDragRef.current) return
@@ -1622,6 +1638,16 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
                 isEditing={editingTextId === item.id}
                 onItemClick={handleItemClick}
                 onDblClick={handleTextDblClick}
+                onContextMenu={(e, id) => {
+                  if (rightMouseDidDragRef.current) return
+                  contextMenuItemHandledRef.current = true
+                  const pos = { x: e.evt.clientX, y: e.evt.clientY }
+                  if (selectedIds.length > 1 && selectedIds.includes(id)) {
+                    multiSelectContextMenuState.openMenu({}, pos)
+                  } else {
+                    textContextMenuState.openMenu({ textId: id }, pos)
+                  }
+                }}
                 onUpdateItem={handleUpdateItem}
               />
             )
@@ -2723,6 +2749,39 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
         )
       })()}
 
+      {/* Cut to Clips tool */}
+      {cuttingVideoId && (() => {
+        const videoItem = items.find((i) => i.id === cuttingVideoId && i.type === 'video') as VideoItem | undefined
+        if (!videoItem) return null
+        return (
+          <VideoRetimeOverlay
+            mode="cut"
+            item={videoItem}
+            points={videoCut.points}
+            stageScale={stageScale}
+            stagePos={stagePos}
+            onPointsChange={videoCut.setPoints}
+            onApply={videoCut.apply}
+            onCancel={videoCut.cancel}
+          />
+        )
+      })()}
+
+      {/* Processing overlays for clips being cut */}
+      {videoCut.jobs.map((job) => (
+        <ProcessingOverlay
+          key={`cut-${job.id}`}
+          x={job.rect.x}
+          y={job.rect.y}
+          width={job.rect.width}
+          height={job.rect.height}
+          stageScale={stageScale}
+          stagePos={stagePos}
+          message={job.queued ? 'Waiting...' : job.progress === null ? 'Creating clip...' : `Creating clip... ${job.progress}%`}
+          onCancel={() => videoCut.cancelJob(job.id)}
+        />
+      ))}
+
       {/* Processing overlays for videos being rendered by Create Video */}
       {videoCreate.jobs.map((job) => (
         <ProcessingOverlay
@@ -3041,6 +3100,7 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
             }
           }}
           onRetime={retime.start}
+          onCutToClips={videoCut.start}
           onDuplicate={(videoItem) => onDuplicateItems?.([videoItem.id])}
           onConvertToGif={(videoItem) => videoToGif.start(videoItem.id)}
           onBakeEdits={onBakeVideoEdits ? (id) => onBakeVideoEdits([id]) : undefined}
@@ -3089,6 +3149,16 @@ const InfiniteCanvas = forwardRef<CanvasHandle, InfiniteCanvasProps>(function In
             })
           }}
           onClose={splatContextMenuState.closeMenu}
+        />
+      )}
+
+      {/* Text block context menu */}
+      {textContextMenuState.menuData && textContextMenuState.menuPosition && (
+        <TextContextMenu
+          position={textContextMenuState.menuPosition}
+          textItem={items.find((i) => i.id === textContextMenuState.menuData!.textId && i.type === 'text') as TextItem | undefined}
+          onDuplicate={(textItem) => onDuplicateItems?.([textItem.id])}
+          onClose={textContextMenuState.closeMenu}
         />
       )}
 

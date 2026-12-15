@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { RetimePoint, VideoItem } from '../../../types'
 
+/** A point on the editor's timeline. In the Cut to Clips tool the span from it on can be `off`. */
+export type TimelinePoint = RetimePoint & { off?: boolean }
+
 /**
+ * Also the Cut to Clips tool (mode "cut"): the same timeline, where the points are cuts, speeds
+ * aren't set, and the bottom of the bar switches each span on or off; applying makes a clip of
+ * each span that's on.
+ *
  * The Adaptive Speed editor, shown over a video in place of it: the original video, and below it
  * a timeline to scrub along (its upper part) and put retime points on. Clicking a point's line,
  * or the bottom of its stretch of the timeline, selects it: it then has a drag handle and a
@@ -66,17 +73,20 @@ function retimedLength(points: RetimePoint[], duration: number): number {
 
 interface VideoRetimeOverlayProps {
   item: VideoItem
+  /** "cut" makes it the Cut to Clips tool */
+  mode?: 'retime' | 'cut'
   /** In order, the first at time 0 */
-  points: RetimePoint[]
+  points: TimelinePoint[]
   stageScale: number
   stagePos: { x: number; y: number }
-  onPointsChange: (points: RetimePoint[]) => void
-  onApply: () => void
+  onPointsChange: (points: TimelinePoint[]) => void
+  /** Told the video's length */
+  onApply: (duration: number) => void
   onCancel: () => void
 }
 
 export default function VideoRetimeOverlay({
-  item, points, stageScale, stagePos, onPointsChange, onApply, onCancel,
+  item, mode = 'retime', points, stageScale, stagePos, onPointsChange, onApply, onCancel,
 }: VideoRetimeOverlayProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const trackRef = useRef<HTMLDivElement>(null)
@@ -155,11 +165,14 @@ export default function VideoRetimeOverlay({
     return () => track.removeEventListener('wheel', onWheel)
   }, [])
 
-  // Space plays / pauses. Left / Right step a frame; with Shift they go to the previous / next retime point
+  // Space plays / pauses, C adds a retime point at the current time. Left / Right step a frame; with Shift they go to the previous / next retime point
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const isSpace = e.key === ' ' || e.code === 'Space'
-      if (!isSpace && e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+      const isAdd = (e.key === 'c' || e.key === 'C') && !e.shiftKey
+      // In the Cut to Clips tool Enter makes the clips (for Adaptive Speed the canvas's keys apply)
+      const isApply = e.key === 'Enter' && actionsRef.current.appliesOnEnter
+      if (!isSpace && !isAdd && !isApply && e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
       if (e.ctrlKey || e.metaKey || e.altKey) return
       const target = e.target as HTMLElement | null
       if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' ||
@@ -170,6 +183,14 @@ export default function VideoRetimeOverlay({
         // Space never presses a button here: take the focus off whatever has it
         if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) document.activeElement.blur()
         if (!e.repeat) actionsRef.current.togglePlay()
+        return
+      }
+      if (isApply) {
+        if (!e.repeat) actionsRef.current.apply()
+        return
+      }
+      if (isAdd) {
+        if (!e.repeat) actionsRef.current.addPoint()
         return
       }
       const direction = e.key === 'ArrowLeft' ? -1 : 1
@@ -206,6 +227,7 @@ export default function VideoRetimeOverlay({
     return () => window.removeEventListener('keydown', onKey, true)
   }, [speedMenu])
 
+  const isCut = mode === 'cut'
   const scaleX = item.scaleX ?? 1
   const scaleY = item.scaleY ?? 1
   const screenW = item.width * scaleX * stageScale
@@ -278,7 +300,9 @@ export default function VideoRetimeOverlay({
     if (e.clientY - rect.top >= TRACK_HEIGHT - SELECT_HEIGHT) {
       e.preventDefault()
       e.stopPropagation()
-      select(indexAt(shownTimeAtMouse(e.clientX)))
+      const index = indexAt(shownTimeAtMouse(e.clientX))
+      if (isCut) toggleSpan(index)
+      else select(index)
       return
     }
     followMouse(e, (clientX) => seek(shownTimeAtMouse(clientX)))
@@ -309,10 +333,16 @@ export default function VideoRetimeOverlay({
   const addPoint = () => {
     if (!canAddPoint) return
     // It starts at the speed already playing there, so adding it changes nothing until it's set
-    const added = { time: currentTime, speed: speedAt(points, currentTime) }
+    const added: TimelinePoint = { time: currentTime, speed: speedAt(points, currentTime) }
+    if (points[indexAt(currentTime)]?.off) added.off = true
     const next = [...points, added].sort((a, b) => a.time - b.time)
     onPointsChange(next)
     select(next.indexOf(added))
+  }
+
+  /** Cut to Clips: switches a span on or off */
+  const toggleSpan = (index: number) => {
+    onPointsChange(points.map((p, i) => (i === index ? { ...p, off: !p.off } : p)))
   }
 
   const setSpeed = (index: number, speed: number) => {
@@ -362,8 +392,8 @@ export default function VideoRetimeOverlay({
   }
 
   // For the listeners set up once
-  const actionsRef = useRef({ zoomBy: (_factor: number) => {}, stepFrame, selectNeighbour, togglePlay })
-  actionsRef.current = { zoomBy: (factor: number) => changeZoom(zoom * factor), stepFrame, selectNeighbour, togglePlay }
+  const actionsRef = useRef({ zoomBy: (_factor: number) => {}, stepFrame, selectNeighbour, togglePlay, addPoint, apply: () => {}, appliesOnEnter: false })
+  actionsRef.current = { zoomBy: (factor: number) => changeZoom(zoom * factor), stepFrame, selectNeighbour, togglePlay, addPoint, apply: () => apply(), appliesOnEnter: isCut }
 
   const openSpeedMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
     if (speedMenu) {
@@ -390,6 +420,10 @@ export default function VideoRetimeOverlay({
     cursor: 'pointer',
   }
   const newLength = retimedLength(points, duration)
+  // Cut to Clips: the spans that are on, each to be a clip
+  const clipCount = points.filter((p, i) => !p.off && (points[i + 1]?.time ?? duration) > p.time).length
+  const canApply = !isCut || (clipCount > 0 && duration > 0)
+  const apply = () => { if (canApply) onApply(duration) }
   const selectedPoint = selected !== null ? points[selected] : undefined
   const selectedX = selectedPoint ? fraction(selectedPoint.time) * innerW : 0
 
@@ -453,9 +487,9 @@ export default function VideoRetimeOverlay({
             onClick={addPoint}
             disabled={!canAddPoint}
             style={{ ...buttonStyle, whiteSpace: 'nowrap', opacity: canAddPoint ? 1 : 0.5, cursor: canAddPoint ? 'pointer' : 'not-allowed' }}
-            title="Change the video's speed from the current time on"
+            title={isCut ? 'Cut the video at the current time (C)' : "Change the video's speed from the current time on (C)"}
           >
-            + Add Retime Point
+            {isCut ? '+ Add Cut' : '+ Add Retime Point'}
           </button>
           <span style={{ flex: 1 }} />
           {/* Timeline zoom: from all of the video (left) to a tenth of it (right) */}
@@ -490,12 +524,23 @@ export default function VideoRetimeOverlay({
             ))}
           </span>
           <span style={{ flex: 1 }} />
-          <span style={{ color: '#bbb', whiteSpace: 'nowrap' }} title="How long the video is at these speeds">
-            New length {formatTime(newLength)}
-          </span>
+          {isCut ? (
+            <span style={{ color: '#bbb', whiteSpace: 'nowrap' }} title="A new video is made of each span that's switched on">
+              {clipCount} {clipCount === 1 ? 'clip' : 'clips'}
+            </span>
+          ) : (
+            <span style={{ color: '#bbb', whiteSpace: 'nowrap' }} title="How long the video is at these speeds">
+              New length {formatTime(newLength)}
+            </span>
+          )}
           <button onClick={onCancel} style={buttonStyle} title="Close without applying (Escape)">Cancel</button>
-          <button onClick={onApply} style={{ ...buttonStyle, backgroundColor: ACCENT, borderColor: ACCENT }} title="Apply (Enter)">
-            Apply
+          <button
+            onClick={apply}
+            disabled={!canApply}
+            style={{ ...buttonStyle, whiteSpace: 'nowrap', backgroundColor: ACCENT, borderColor: ACCENT, opacity: canApply ? 1 : 0.5, cursor: canApply ? 'pointer' : 'not-allowed' }}
+            title={isCut ? 'Make a new video of each span (Enter)' : 'Apply (Enter)'}
+          >
+            {isCut ? 'Create Clips' : 'Apply'}
           </button>
         </div>
 
@@ -519,7 +564,7 @@ export default function VideoRetimeOverlay({
               >
                 <div
                   onMouseDown={(e) => startPointDrag(e, selected)}
-                  title={`Drag to move this retime point (${formatTime(selectedPoint.time)})`}
+                  title={`Drag to move this ${isCut ? 'cut' : 'retime point'} (${formatTime(selectedPoint.time)})`}
                   style={{
                     width: 32,
                     boxSizing: 'border-box',
@@ -537,7 +582,7 @@ export default function VideoRetimeOverlay({
                 </div>
                 <button
                   onClick={() => removePoint(selected)}
-                  title="Remove this retime point"
+                  title={isCut ? 'Remove this cut' : 'Remove this retime point'}
                   style={{ ...buttonStyle, width: 20, padding: 0, lineHeight: 1 }}
                 >
                   ×
@@ -566,7 +611,7 @@ export default function VideoRetimeOverlay({
                     width: (end - start) * innerW,
                     top: 0,
                     height: '100%',
-                    backgroundColor: speedColor(p.speed),
+                    backgroundColor: isCut ? (p.off ? '#2b2b2b' : '#2f6f4a') : speedColor(p.speed),
                     pointerEvents: 'none',
                   }}
                 >
@@ -578,7 +623,9 @@ export default function VideoRetimeOverlay({
                       bottom: 0,
                       height: SELECT_HEIGHT,
                       boxSizing: 'border-box',
-                      backgroundColor: i === selected ? ACCENT : 'rgba(0, 0, 0, 0.4)',
+                      backgroundColor: isCut
+                        ? (p.off ? 'rgba(0, 0, 0, 0.4)' : '#46b874')
+                        : i === selected ? ACCENT : 'rgba(0, 0, 0, 0.4)',
                       borderTop: '1px solid rgba(255, 255, 255, 0.25)',
                     }}
                   />
@@ -598,7 +645,7 @@ export default function VideoRetimeOverlay({
                     e.stopPropagation()
                     select(i)
                   }}
-                  title={i === 0 ? 'The speed from the start' : `Retime point at ${formatTime(p.time)}`}
+                  title={isCut ? (i === 0 ? 'The start' : `Cut at ${formatTime(p.time)}`) : i === 0 ? 'The speed from the start' : `Retime point at ${formatTime(p.time)}`}
                   style={{
                     position: 'absolute',
                     left: x - 5,
@@ -634,10 +681,37 @@ export default function VideoRetimeOverlay({
               const start = Math.max(0, fraction(p.time))
               const end = Math.min(1, fraction(points[i + 1]?.time ?? duration))
               if (end <= start) return null
-              const isSelected = i === selected
-              const width = isSelected ? 58 : 40
-              if (!isSelected && (end - start) * innerW < 30) return null
+              const isSelected = !isCut && i === selected
+              const width = isCut ? 86 : isSelected ? 58 : 40
+              if (!isSelected && (end - start) * innerW < (isCut ? 50 : 30)) return null
               const x = Math.max(0, Math.min(innerW - width, ((start + end) / 2) * innerW - width / 2))
+              if (isCut) {
+                // The clip this span makes and how long it is, or that it's off; clicking switches it
+                const clipNumber = points.slice(0, i + 1).filter((q) => !q.off).length
+                const length = (points[i + 1]?.time ?? duration) - p.time
+                return (
+                  <div
+                    key={`speed-${i}`}
+                    data-keeps-selection
+                    onClick={() => toggleSpan(i)}
+                    title={p.off ? 'Off: no clip is made of this span. Click to switch it on.' : 'Click to switch this span off'}
+                    style={{
+                      position: 'absolute',
+                      left: x,
+                      top: 0,
+                      width,
+                      lineHeight: `${LABEL_ROW_HEIGHT - 2}px`,
+                      textAlign: 'center',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      color: p.off ? '#777' : '#ccc',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {p.off ? 'off' : `Clip ${clipNumber} · ${length.toFixed(1)}s`}
+                  </div>
+                )
+              }
               return isSelected ? (
                 <button
                   key={`speed-${i}`}

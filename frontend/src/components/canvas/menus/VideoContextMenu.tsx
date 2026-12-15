@@ -12,6 +12,7 @@ interface VideoContextMenuProps {
   onUpdateItem: (id: string, changes: Partial<VideoItem>) => void
   onCrop: (videoId: string) => void
   onRetime: (videoId: string) => void
+  onCutToClips: (videoId: string) => void
   onDuplicate: (videoItem: VideoItem) => void
   onConvertToGif: (videoItem: VideoItem) => void
   onBakeEdits?: (videoId: string) => void
@@ -27,6 +28,7 @@ export default function VideoContextMenu({
   onUpdateItem,
   onCrop,
   onRetime,
+  onCutToClips,
   onDuplicate,
   onConvertToGif,
   onBakeEdits,
@@ -88,6 +90,12 @@ export default function VideoContextMenu({
   const handleRetime = () => {
     if (!videoItem) { onClose(); return }
     onRetime(videoItem.id)
+    onClose()
+  }
+
+  const handleCutToClips = () => {
+    if (!videoItem) { onClose(); return }
+    onCutToClips(videoItem.id)
     onClose()
   }
 
@@ -212,6 +220,11 @@ export default function VideoContextMenu({
         {
           label: 'Adaptive Speed', onClick: handleRetime, blocked: hasCropTrimEdits,
           blockedTitle: 'Remove or bake the Crop / Trim edits first',
+        },
+        {
+          // Clips are cut from the original video, so it can't have edits of its own
+          label: 'Cut to Clips', onClick: handleCutToClips, blocked: hasCropTrimEdits || hasRetime,
+          blockedTitle: 'Remove or bake the edits first',
         },
       ]).map(({ label, onClick, blocked, blockedTitle }) => {
         const disabled = isOffline || blocked

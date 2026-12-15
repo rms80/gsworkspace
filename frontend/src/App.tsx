@@ -23,7 +23,7 @@ import { useViewportManager } from './hooks/useViewportManager'
 import { useAutoSave } from './hooks/useAutoSave'
 import { useAuth } from './hooks/useAuth'
 import { useBackgroundOperations } from './contexts/BackgroundOperationsContext'
-import { CanvasItem, ImageItem, VideoItem, Scene, TextFileFormat, Model3DFormat, SplatFormat } from './types'
+import { CanvasItem, ImageItem, VideoItem, TextItem, Scene, TextFileFormat, Model3DFormat, SplatFormat } from './types'
 import { saveScene, loadScene, listScenes, deleteScene, loadHistory, isOfflineMode, setOfflineMode, getStorageMode, setStorageMode, StorageMode, getContentUrl, getSceneSize } from './api/scenes'
 import { getCodingRobotEnabled } from './utils/experimentalSettings'
 import { resolvePosition, randomFixedPosition, centeredAtPoint } from './utils/itemPositioning'
@@ -1271,32 +1271,45 @@ function App() {
   // Duplicate images/videos with everything carried over (crop and other edits, size, scale,
   // rotation...). Copies keep their relative layout, are placed below and to the right of the
   // originals, and become the selection. Adding the copies and the selection change are one undo step.
-  const duplicateItems = useCallback(async (ids: string[]) => {
-    if (!activeSceneId || isOffline) return
+  //
+  // Text blocks are duplicated too. With inPlace (an Alt-drag) the copies stay exactly where the
+  // originals are, just under them, and the selection is left alone: the originals are being
+  // dragged away, so the copies take their place.
+  const duplicateItems = useCallback(async (ids: string[], options?: { inPlace?: boolean }) => {
+    if (!activeSceneId) return
     const sceneId = activeSceneId
-    const sources = items.filter((i): i is MediaItem => ids.includes(i.id) && (i.type === 'image' || i.type === 'video'))
+    const inPlace = !!options?.inPlace
+    // Media files are copied by the server, so media can't be duplicated offline
+    const sources = items.filter((i): i is MediaItem | TextItem =>
+      ids.includes(i.id) && (i.type === 'text' || (!isOffline && (i.type === 'image' || i.type === 'video'))))
     if (sources.length === 0) return
 
     // Below the originals' bounding box with a gap of a quarter item height, shifted right by
     // half an item width (using the average displayed size)
-    const visualWidths = sources.map((i) => i.width * (i.scaleX ?? 1))
-    const visualHeights = sources.map((i) => i.height * (i.scaleY ?? 1))
+    const visualWidths = sources.map((i) => i.width * (i.type === 'text' ? 1 : i.scaleX ?? 1))
+    const visualHeights = sources.map((i) => i.height * (i.type === 'text' ? 1 : i.scaleY ?? 1))
     const avgWidth = visualWidths.reduce((a, b) => a + b, 0) / sources.length
     const avgHeight = visualHeights.reduce((a, b) => a + b, 0) / sources.length
     const top = Math.min(...sources.map((i) => i.y))
     const bottom = Math.max(...sources.map((i, idx) => i.y + visualHeights[idx]))
-    const offsetX = avgWidth * 0.5
-    const offsetY = bottom - top + avgHeight * 0.25
+    const offsetX = inPlace ? 0 : avgWidth * 0.5
+    const offsetY = inPlace ? 0 : bottom - top + avgHeight * 0.25
 
-    startOperation()
-    let results: PromiseSettledResult<MediaItem>[]
+    const hasMedia = sources.some((i) => i.type !== 'text')
+    if (hasMedia) startOperation()
+    let results: PromiseSettledResult<MediaItem | TextItem>[]
     try {
-      results = await Promise.allSettled(sources.map((item): Promise<MediaItem> => item.type === 'image'
-        ? duplicateImage(sceneId, item, offsetX, offsetY)
-        : duplicateVideo(sceneId, item, offsetX, offsetY)))
+      results = await Promise.allSettled(sources.map(async (item): Promise<MediaItem | TextItem> => {
+        if (item.type === 'text') return { ...item, id: uuidv4(), x: item.x + offsetX, y: item.y + offsetY }
+        return item.type === 'image'
+          ? duplicateImage(sceneId, item, offsetX, offsetY)
+          : duplicateVideo(sceneId, item, offsetX, offsetY)
+      }))
     } finally {
-      endOperation()
+      if (hasMedia) endOperation()
     }
+    const sourceOf = new Map<string, string>()
+    results.forEach((r, i) => { if (r.status === 'fulfilled') sourceOf.set(r.value.id, sources[i].id) })
     const copies = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
     results.forEach((r) => {
       if (r.status === 'rejected') console.error('Failed to duplicate item:', r.reason)
@@ -1309,19 +1322,34 @@ function App() {
     const existingImageNames = getExistingImageNames(items)
     const existingVideoNames = getExistingVideoNames(items)
     for (const copy of copies) {
+      if (copy.type === 'text') continue
       const existing = copy.type === 'image' ? existingImageNames : existingVideoNames
       copy.name = generateUniqueName(copy.name || (copy.type === 'image' ? 'Image' : 'Video'), existing)
       existing.push(copy.name)
     }
 
-    const oldSelection = selectionMap.get(sceneId) ?? []
-    const newSelection = copies.map((c) => c.id)
-    pushChange(new MultiStepChange([
-      ...copies.map((c) => new AddObjectChange(c)),
-      new SelectionChange(oldSelection, newSelection),
-    ]))
-    updateActiveSceneItems((prev) => [...prev, ...copies])
-    setSelectionMap((prev) => new Map(prev).set(sceneId, newSelection))
+    if (inPlace) {
+      pushChange(new MultiStepChange(copies.map((c) => new AddObjectChange(c))))
+      // Each just under the item it was copied from
+      updateActiveSceneItems((prev) => {
+        const placed = new Set<string>()
+        const next = prev.flatMap((i) => {
+          const under = copies.filter((c) => sourceOf.get(c.id) === i.id)
+          under.forEach((c) => placed.add(c.id))
+          return [...under, i]
+        })
+        return [...next, ...copies.filter((c) => !placed.has(c.id))]
+      })
+    } else {
+      const oldSelection = selectionMap.get(sceneId) ?? []
+      const newSelection = copies.map((c) => c.id)
+      pushChange(new MultiStepChange([
+        ...copies.map((c) => new AddObjectChange(c)),
+        new SelectionChange(oldSelection, newSelection),
+      ]))
+      updateActiveSceneItems((prev) => [...prev, ...copies])
+      setSelectionMap((prev) => new Map(prev).set(sceneId, newSelection))
+    }
 
     // Render the server-side edited file where the copy doesn't have one yet (display of image
     // crops doesn't depend on it; video speed/trim/audio edits do)

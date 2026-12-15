@@ -11,6 +11,7 @@ interface TextItemRendererProps {
   isEditing: boolean
   onItemClick: (e: Konva.KonvaEventObject<MouseEvent>, id: string) => void
   onDblClick: (id: string) => void
+  onContextMenu: (e: Konva.KonvaEventObject<MouseEvent>, id: string) => void
   onUpdateItem: (id: string, changes: Partial<TextItem>) => void
 }
 
@@ -20,6 +21,7 @@ export default function TextItemRenderer({
   isEditing,
   onItemClick,
   onDblClick,
+  onContextMenu,
   onUpdateItem,
 }: TextItemRendererProps) {
   const padding = 8
@@ -49,6 +51,11 @@ export default function TextItemRenderer({
       }}
       onClick={(e) => onItemClick(e, item.id)}
       onDblClick={() => onDblClick(item.id)}
+      onContextMenu={(e) => {
+        e.evt.preventDefault()
+        e.cancelBubble = true
+        onContextMenu(e, item.id)
+      }}
       onDragEnd={(e) => {
         onUpdateItem(item.id, { x: snapToGrid(e.target.x()), y: snapToGrid(e.target.y()) })
       }}

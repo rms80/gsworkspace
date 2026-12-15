@@ -121,6 +121,11 @@ router.post('/duplicate', async (req, res) => {
 router.post('/bake-edits', async (req, res) => {
   const files: string[] = []
   let input: LocalFile | null = null
+  // The client going away before the response (it cancelled) stops the render
+  const cancelled = new AbortController()
+  res.on('close', () => {
+    if (!res.writableFinished) cancelled.abort()
+  })
   try {
     const { sceneId, videoId, newVideoId, useRendered } = req.body
     if (![sceneId, videoId, newVideoId].every((id) => typeof id === 'string' && uuidValidate(id))) {
@@ -149,12 +154,17 @@ router.post('/bake-edits', async (req, res) => {
     const output = tempPath('output')
     files.push(intermediate, output)
 
-    await applyVideoEdits(input.path, output, intermediate, edits)
+    await applyVideoEdits(input.path, output, intermediate, edits, progressReporter(res), cancelled.signal)
+    if (cancelled.signal.aborted) throw new Error('Cancelled')
     const probe = await probeVideo(output)
     const fileSize = await saveRendered(key, output)
 
     res.json({ success: true, url: getPublicUrl(key), width: probe.width, height: probe.height, fileSize })
   } catch (error) {
+    if (cancelled.signal.aborted) {
+      console.log('bake-edits cancelled by the client')
+      return
+    }
     sendError(res, error, 'Failed to bake video edits')
   } finally {
     input?.release()
