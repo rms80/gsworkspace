@@ -53,12 +53,19 @@ export function duplicateVideoFiles(sceneId: string, videoId: string, newVideoId
  * Make a video's edits the original file of a new item id. With useRendered the server copies the
  * edited version it already rendered for the video, if it has one; otherwise it renders the edits.
  */
-export function bakeVideoEdits(sceneId: string, videoId: string, newVideoId: string, edits: VideoEdits, useRendered: boolean) {
+export function bakeVideoEdits(
+  sceneId: string, videoId: string, newVideoId: string, edits: VideoEdits, useRendered: boolean,
+  /** Told how far along a render is, from 0 to 1 */
+  onProgress?: (fraction: number) => void,
+  /** Aborting it cancels the bake: the server stops rendering */
+  signal?: AbortSignal,
+) {
   validateUuid(sceneId, 'scene ID')
   validateUuid(videoId, 'video ID')
   validateUuid(newVideoId, 'new video ID')
-  return post<{ url: string; width: number; height: number; fileSize: number }>(
-    'bake-edits', { sceneId, videoId, newVideoId, edits, useRendered }
+  return postWithProgress<{ url: string; width: number; height: number; fileSize: number }>(
+    `${API_BASE}/bake-edits`, { sceneId, videoId, newVideoId, edits, useRendered }, 'Failed to bake video edits',
+    { onProcessing: onProgress, signal },
   )
 }
 
